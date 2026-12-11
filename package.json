@@ -1,9 +1,9 @@
 {
   "name": "inventory-management",
   "private": true,
-  "version": "1.2.11",
+  "version": "1.2.17",
   "description": "Inventory Management & POS System",
-  "author": "Softcraft-Tehnologies",
+  "author": "Softcraft-Technologies",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
@@ -16,6 +16,10 @@
     "clean": "rm -rf dist server.js dist-electron",
     "lint": "tsc --noEmit",
     "build:win": "vite build && electron-builder --win",
+    "build:installer": "vite build && electron-builder --win nsis",
+    "build:portable": "vite build && electron-builder --win portable",
+    "publish:github": "vite build && electron-builder --win --publish always",
+    "release:github": "vite build && electron-builder --win --publish always",
     "publish:win": "vite build && electron-builder --win --publish always",
     "publish:draft": "vite build && electron-builder --win --publish onTagOrDraft"
   },
@@ -37,28 +41,45 @@
       "provider": "github",
       "owner": "Wagbega",
       "repo": "inventory-management",
-      "releaseType": "release"
+      "private": false
     },
     "win": {
       "icon": "electron/icons/icon.ico",
       "target": [
-        "nsis",
-        "portable"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
     },
     "nsis": {
+      "artifactName": "Inventory-Management-Setup-${version}.${ext}",
       "oneClick": false,
+      "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "installerIcon": "electron/icons/icon.ico",
       "uninstallerIcon": "electron/icons/icon.ico",
       "installerHeaderIcon": "electron/icons/icon.ico",
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "shortcutName": "Inventory Management",
+      "uninstallDisplayName": "Inventory Management"
+    },
+    "portable": {
+      "artifactName": "Inventory-Management-Portable-${version}.${ext}"
     },
     "appx": {
       "identityName": "InventoryManagement",
       "backgroundColor": "#2563eb",
-      "publisher": "CN=InventoryManagement"
+      "publisher": "Softcraft-Technologies"
     },
     "mac": {
       "icon": "electron/icons/icon.png",
@@ -97,8 +118,10 @@
     "@types/node": "^22.14.0",
     "@types/qrcode": "^1.5.6",
     "autoprefixer": "^10.4.21",
+    "electron": "^34.0.0",
     "electron-builder": "^26.15.3",
     "esbuild": "^0.25.0",
+    "firebase-tools": "^14.0.0",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",

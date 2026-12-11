@@ -6,17 +6,11 @@ import {
   RefreshCw,
   UploadCloud,
   DownloadCloud,
-  QrCode,
-  Copy,
-  Check,
-  Plus,
-  Package,
-  Barcode,
-  Sparkles,
-  ExternalLink,
   ShieldCheck,
   Zap,
   Cloud,
+  Clock,
+  Activity,
 } from 'lucide-react';
 import { InventoryItem } from '../types';
 import {
@@ -24,27 +18,49 @@ import {
   uploadAllItemsToFirestore,
   fetchRemoteItems,
   saveItemToFirestore,
+  saveItemsBatchToFirestore,
+  mergeRemoteItemsByTimestamp,
   getFirebaseConfig,
+  getOfflineOutbox,
+  subscribeToOfflineOutbox,
+  getPendingOutboxDocIds,
+  flushOfflineOutbox,
+  OfflineOutboxOperation,
+  getSyncedNowIso,
 } from '../services/firebaseSync';
+import { getLocalTodayDateString } from '../utils/date';
 
 interface FirebaseSyncManagerProps {
   items: InventoryItem[];
   isAdmin: boolean;
   onItemsUpdated: (updatedItems: InventoryItem[]) => void;
   onOpenMobileIntake?: () => void;
+  lastSyncTime?: string;
+  isSyncingCloud?: boolean;
+  pendingOutboxCount?: number;
+  isOnline?: boolean;
+  onSyncNow?: () => Promise<void> | void;
 }
 
 export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
   items,
   isAdmin,
   onItemsUpdated,
-  onOpenMobileIntake,
+  lastSyncTime,
+  isSyncingCloud = false,
+  pendingOutboxCount = 0,
+  isOnline = true,
+  onSyncNow,
 }) => {
   const [connectionStatus, setConnectionStatus] = useState<'checking' | 'connected' | 'error'>('checking');
   const [statusMessage, setStatusMessage] = useState<string>('Verifying Firestore connection...');
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<'sync' | 'intake'>('sync');
+  const [syncNotification, setSyncNotification] = useState<{
+    type: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+  const [queuedOps, setQueuedOps] = useState<OfflineOutboxOperation[]>(() => getOfflineOutbox());
 
   // Quick remote test intake state
   const [newSku, setNewSku] = useState('');
@@ -60,8 +76,17 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
 
   const firebaseConfig = getFirebaseConfig();
 
+  const showNotification = (type: 'success' | 'error' | 'info', text: string) => {
+    setSyncNotification({ type, text });
+    setTimeout(() => setSyncNotification(null), 4500);
+  };
+
   useEffect(() => {
     checkConnection();
+    const unsub = subscribeToOfflineOutbox((ops) => {
+      setQueuedOps(ops);
+    });
+    return () => unsub();
   }, []);
 
   const checkConnection = async () => {
@@ -79,16 +104,16 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
 
   const handlePushAllToCloud = async () => {
     if (!isAdmin) {
-      alert('Permission Denied: Only administrators can push bulk inventory to cloud.');
+      showNotification('error', 'Permission Denied: Only administrators can push bulk inventory to cloud.');
       return;
     }
     setIsSyncing(true);
     try {
       const count = await uploadAllItemsToFirestore(items);
-      alert(`Successfully synced ${count} inventory items to Firebase Firestore.`);
+      showNotification('success', `Successfully pushed ${count} inventory items to Firebase Firestore.`);
       await checkConnection();
     } catch (err: any) {
-      alert(`Failed to sync to Firestore: ${err?.message || 'Unknown error'}`);
+      showNotification('error', `Failed to sync to Firestore: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsSyncing(false);
     }
@@ -99,33 +124,54 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
     try {
       const remoteItems = await fetchRemoteItems();
       if (remoteItems.length === 0) {
-        alert('No items found in Firestore cloud database. You can push your desktop items first.');
+        showNotification('info', 'No items found in Firestore cloud database. You can push your desktop items first.');
       } else {
-        // Merge with local items by id or sku
-        const mergedMap = new Map<string, InventoryItem>();
-        items.forEach((it) => mergedMap.set(it.id, it));
-        remoteItems.forEach((it) => mergedMap.set(it.id, it));
-        const combined = Array.from(mergedMap.values());
-        onItemsUpdated(combined);
-        alert(`Successfully pulled and synchronized ${remoteItems.length} items from Firebase Firestore.`);
+        let deletedSet = new Set<string>();
+        try {
+          const savedDeleted = localStorage.getItem('win_inv_deleted_ids');
+          if (savedDeleted) deletedSet = new Set<string>(JSON.parse(savedDeleted));
+        } catch {}
+
+        const { merged, hasChanges, localNewerItems } = mergeRemoteItemsByTimestamp(
+          items,
+          remoteItems,
+          deletedSet,
+          getPendingOutboxDocIds('items')
+        );
+        if (hasChanges) {
+          onItemsUpdated(merged);
+        }
+        if (localNewerItems.length > 0) {
+          await saveItemsBatchToFirestore(localNewerItems);
+        }
+        showNotification(
+          'success',
+          localNewerItems.length > 0
+            ? `Synced ${remoteItems.length} cloud item(s) and preserved & uploaded ${localNewerItems.length} newer local update(s).`
+            : `Successfully pulled and synchronized ${remoteItems.length} items from Firebase Firestore.`
+        );
       }
     } catch (err: any) {
-      alert(`Failed to fetch from Firestore: ${err?.message || 'Unknown error'}`);
+      showNotification('error', `Failed to fetch from Firestore: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsSyncing(false);
     }
   };
 
-  const handleCopy = (text: string, keyName: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(keyName);
-    setTimeout(() => setCopiedKey(null), 2500);
+  const handleManualSyncClick = async () => {
+    if (onSyncNow) {
+      await onSyncNow();
+    } else {
+      await flushOfflineOutbox();
+    }
+    setQueuedOps(getOfflineOutbox());
+    await checkConnection();
   };
 
   const handleRemoteSubmitIntake = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) {
-      alert('Please enter an item name.');
+      showNotification('error', 'Please enter an item name.');
       return;
     }
 
@@ -133,7 +179,7 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
     const id = 'item_' + Math.random().toString(36).substring(2, 9);
     const sku = newSku.trim() || `SKU-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    const now = new Date().toISOString();
+    const now = getSyncedNowIso();
     const newItem: InventoryItem = {
       id,
       sku,
@@ -147,7 +193,7 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
       barcode: newBarcode.trim() || undefined,
       location: 'Store Floor',
       notes: 'Added remotely via Cloud Intake Portal',
-      lastRestocked: now,
+      lastRestocked: getLocalTodayDateString(),
       createdAt: now,
       updatedAt: now,
     };
@@ -155,14 +201,19 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
     try {
       await saveItemToFirestore(newItem);
       onItemsUpdated([newItem, ...items]);
-      setIntakeSuccessMsg(`"${newItem.name}" (${newItem.sku}) loaded remotely into Firestore!`);
+      const isQueuedOffline = getPendingOutboxDocIds('items').has(newItem.id);
+      setIntakeSuccessMsg(
+        isQueuedOffline
+          ? `"${newItem.name}" (${newItem.sku}) saved to persistent offline queue — will sync automatically when online.`
+          : `"${newItem.name}" (${newItem.sku}) loaded remotely into Firestore!`
+      );
       // Reset form
       setNewName('');
       setNewSku('');
       setNewBarcode('');
       setTimeout(() => setIntakeSuccessMsg(null), 4000);
     } catch (err: any) {
-      alert(`Failed to save remotely: ${err?.message || 'Unknown error'}`);
+      showNotification('error', `Failed to save item: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsSubmittingIntake(false);
     }
@@ -170,6 +221,36 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Inline Feedback Toast */}
+      {syncNotification && (
+        <div
+          className={`p-3 rounded-lg border text-xs font-medium flex items-center justify-between space-x-2 animate-fade-in ${
+            syncNotification.type === 'success'
+              ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+              : syncNotification.type === 'error'
+              ? 'bg-rose-50 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 border-rose-300 dark:border-rose-800'
+              : 'bg-blue-50 text-blue-800 dark:bg-blue-950/80 dark:text-blue-300 border-blue-300 dark:border-blue-800'
+          }`}
+        >
+          <div className="flex items-center space-x-2">
+            {syncNotification.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : syncNotification.type === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            ) : (
+              <Cloud className="w-4 h-4 text-blue-600 shrink-0" />
+            )}
+            <span>{syncNotification.text}</span>
+          </div>
+          <button
+            onClick={() => setSyncNotification(null)}
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer text-xs"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Top Cloud Status Banner */}
       <div className="p-4 rounded-xl border border-black/[0.08] dark:border-white/[0.08] bg-slate-50 dark:bg-slate-800/60 shadow-xs">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
@@ -281,6 +362,151 @@ export const FirebaseSyncManager: React.FC<FirebaseSyncManagerProps> = ({
       {/* TAB 1: SYNC CONTROLS */}
       {activeSubTab === 'sync' && (
         <div className="space-y-4">
+          {/* Persistent Offline Cache & Outbox Sync Card */}
+          <div className="p-4 rounded-xl border border-blue-500/30 dark:border-blue-500/20 bg-gradient-to-br from-blue-50/60 via-indigo-50/30 to-purple-50/30 dark:from-blue-950/40 dark:via-indigo-950/20 dark:to-purple-950/20 space-y-3 shadow-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-center space-x-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                  <Clock className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center space-x-2">
+                    <h4 className="font-bold text-xs text-slate-900 dark:text-slate-100">
+                      Persistent Offline Cache & Outbox Sync
+                    </h4>
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full text-[9px] font-bold uppercase tracking-wider border flex items-center space-x-1 shrink-0 ${
+                        isOnline
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+                          : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                        }`}
+                      />
+                      <span>{isOnline ? 'Online & Live' : 'Offline Mode'}</span>
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    IndexedDB persistent disk cache with atomic stock deltas. Offline sales, expenses, and dispatches survive restarts and auto-upload on reconnect with zero background polling.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleManualSyncClick}
+                disabled={isSyncingCloud}
+                className="flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs cursor-pointer disabled:opacity-50 transition-colors shrink-0"
+                title="Flush queued offline operations and refresh Firestore connection"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloud ? 'animate-spin' : ''}`} />
+                <span>{isSyncingCloud ? 'Syncing Outbox...' : 'Sync & Flush Outbox'}</span>
+              </button>
+            </div>
+
+            {/* Cache & Outbox Health Metrics Bar */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[11px]">
+              <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-black/[0.05] dark:border-white/[0.05] flex flex-col justify-between">
+                <span className="text-slate-500 text-[10px]">Local Persistence</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200 mt-0.5 truncate">
+                  IndexedDB Cache Active
+                </span>
+                <span className="text-[9.5px] text-slate-400 mt-0.5">
+                  {lastSyncTime
+                    ? `Last synced ${new Date(lastSyncTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                    : 'Ready across restarts'}
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-black/[0.05] dark:border-white/[0.05] flex flex-col justify-between">
+                <span className="text-slate-500 text-[10px]">Offline Outbox Queue</span>
+                <span
+                  className={`font-bold mt-0.5 flex items-center space-x-1 ${
+                    Math.max(pendingOutboxCount, queuedOps.length) > 0
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  <span>
+                    {Math.max(pendingOutboxCount, queuedOps.length) > 0
+                      ? `${Math.max(pendingOutboxCount, queuedOps.length)} Pending Upload(s)`
+                      : '0 Pending (All Synced)'}
+                  </span>
+                </span>
+                <span className="text-[9.5px] text-slate-400 mt-0.5">Auto-flushes on reconnect</span>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-black/[0.05] dark:border-white/[0.05] flex flex-col justify-between">
+                <span className="text-slate-500 text-[10px]">Conflict & Quota Guard</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200 mt-0.5">
+                  Atomic Stock Deltas
+                </span>
+                <span className="text-[9.5px] text-slate-400 mt-0.5">0 background polling reads</span>
+              </div>
+            </div>
+
+            {/* Queued Offline Operations Table or Clean Status */}
+            {queuedOps.length > 0 ? (
+              <div className="pt-2 border-t border-black/[0.05] dark:border-white/[0.05] space-y-1.5">
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <span className="font-semibold text-amber-700 dark:text-amber-300 flex items-center space-x-1">
+                    <Activity className="w-3 h-3 text-amber-500" />
+                    <span>Queued Offline Operations Waiting for Cloud Sync</span>
+                  </span>
+                  <span className="text-slate-400 text-[10px]">{queuedOps.length} pending</span>
+                </div>
+                <div className="max-h-40 overflow-y-auto overflow-x-auto rounded-lg border border-black/[0.06] dark:border-white/[0.06] bg-white dark:bg-slate-900">
+                  <table className="w-full text-left text-[10.5px] min-w-[420px]">
+                    <thead className="bg-slate-100 dark:bg-slate-800/80 sticky top-0 text-slate-600 dark:text-slate-400 font-semibold">
+                      <tr>
+                        <th className="p-1.5 pl-2">Time</th>
+                        <th className="p-1.5">Collection</th>
+                        <th className="p-1.5">Operation</th>
+                        <th className="p-1.5 pr-2 text-right">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/[0.04] dark:divide-white/[0.04] font-mono text-[10px]">
+                      {queuedOps.map((op) => (
+                        <tr key={op.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                          <td className="p-1.5 pl-2 text-slate-700 dark:text-slate-300 font-sans">
+                            {new Date(op.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                          </td>
+                          <td className="p-1.5 text-slate-600 dark:text-slate-300">{op.collection}</td>
+                          <td className="p-1.5">
+                            <span
+                              className={`px-1.5 py-0.2 rounded font-sans text-[9px] font-bold uppercase tracking-wider ${
+                                op.opType === 'delete'
+                                  ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                                  : op.opType === 'stock_delta'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                  : 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                              }`}
+                            >
+                              {op.opType === 'stock_delta'
+                                ? `Delta (${(op.delta || 0) >= 0 ? `+${op.delta}` : op.delta})`
+                                : op.opType}
+                            </span>
+                          </td>
+                          <td className="p-1.5 pr-2 text-right text-slate-600 dark:text-slate-300 font-sans truncate max-w-[160px]">
+                            {op.label || op.docId}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="pt-2 border-t border-black/[0.05] dark:border-white/[0.05] text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center space-x-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>All local stock movements, receipts, expenses, and edits are synced to cloud.</span>
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {/* Push Local Items */}
             <div className="p-4 rounded-xl border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-slate-800/40 flex flex-col justify-between">

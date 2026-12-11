@@ -21,6 +21,7 @@ import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AndroidAppView } from './components/mobile/AndroidAppView';
 import { DailySalesRecapView } from './components/DailySalesRecapView';
 import { SalesRepDispatchView } from './components/SalesRepDispatchView';
+import { CrateReturnModal } from './components/CrateReturnModal';
 
 import {
   InventoryItem,
@@ -39,6 +40,8 @@ import {
   BankDeposit,
   SalesRepDispatch,
   DispatchedProductLine,
+  CreditCustomerPayment,
+  CrateReturn,
 } from './types';
 import {
   defaultItems,
@@ -63,11 +66,33 @@ import {
 } from './utils/cloudBackup';
 import { sound } from './utils/audio';
 import { getItemPricing } from './utils/pricing';
+import { getLocalTodayDateString } from './utils/date';
 import {
   subscribeToRemoteItems,
   saveItemToFirestore,
+  saveItemsBatchToFirestore,
+  adjustItemStockDeltaInFirestore,
+  adjustItemsStockDeltaBatchInFirestore,
+  mergeRemoteItemsByTimestamp,
   deleteItemFromFirestore,
   saveMovementToFirestore,
+  deleteMovementFromFirestore,
+  uploadAllMovementsToFirestore,
+  subscribeToRemoteMovements,
+  saveReceiptToFirestore,
+  deleteReceiptFromFirestore,
+  uploadAllReceiptsToFirestore,
+  subscribeToRemoteReceipts,
+  savePurchaseOrderToFirestore,
+  deletePurchaseOrderFromFirestore,
+  uploadAllPurchaseOrdersToFirestore,
+  subscribeToRemotePurchaseOrders,
+  saveSupplierToFirestore,
+  deleteSupplierFromFirestore,
+  uploadAllSuppliersToFirestore,
+  subscribeToRemoteSuppliers,
+  saveStoreSettingsToFirestore,
+  subscribeToStoreSettings,
   testFirestoreConnection,
   subscribeToRemoteExpenses,
   saveExpenseToFirestore,
@@ -78,133 +103,80 @@ import {
   subscribeToRemoteDispatches,
   saveDispatchToFirestore,
   deleteDispatchFromFirestore,
+  subscribeToRemoteCreditPayments,
+  saveCreditPaymentToFirestore,
+  deleteCreditPaymentFromFirestore,
+  subscribeToRemoteCrateReturns,
+  saveCrateReturnToFirestore,
+  deleteCrateReturnFromFirestore,
   ensureCloudDevPasswordInitialized,
   upsertActiveDeviceSession,
-  subscribeToActiveDevices,
+  subscribeToLocalDeviceSession,
   getOrCreateLocalDeviceId,
+  flushOfflineOutbox,
+  getPendingOutboxCount,
+  getPendingOutboxDocIds,
+  subscribeToOfflineOutbox,
+  LAST_SYNC_CHECK_STORAGE_KEY,
+  saveUserToFirestore,
+  deleteUserFromFirestore,
+  uploadAllUsersToFirestore,
+  fetchRemoteUsers,
+  subscribeToRemoteUsers,
+  getSyncedNowIso,
 } from './services/firebaseSync';
 
 const defaultMockReceipts: ReceiptData[] = [];
-
-const defaultExpenses: DailyExpense[] = [
-  {
-    id: 'exp-1',
-    date: new Date().toISOString().split('T')[0],
-    category: 'electricity',
-    amount: 12500,
-    description: 'PHCN prepaid electricity token recharge for warehouse',
-    paymentSource: 'Cash Sales',
-    time: '09:30 AM',
-    createdAt: new Date().toISOString(),
-    recordedBy: 'Alex Rivera',
-  },
-  {
-    id: 'exp-2',
-    date: new Date().toISOString().split('T')[0],
-    category: 'vehicle_fuel',
-    amount: 18000,
-    description: '35L PMS Fuel for dispatch delivery van',
-    paymentSource: 'Cash Sales',
-    time: '11:15 AM',
-    createdAt: new Date().toISOString(),
-    recordedBy: 'Alex Rivera',
-  },
-  {
-    id: 'exp-3',
-    date: new Date().toISOString().split('T')[0],
-    category: 'vehicle_repair',
-    amount: 25000,
-    description: 'Front brake pads & suspension bushing replacement',
-    vehicleNumber: 'LAG-492-XA',
-    driverName: 'Emeka Johnson',
-    paymentSource: 'Bank Transfer',
-    time: '01:45 PM',
-    createdAt: new Date().toISOString(),
-    recordedBy: 'Alex Rivera',
-  },
-];
-
-const defaultBankDeposits: BankDeposit[] = [
-  {
-    id: 'dep-1',
-    date: new Date().toISOString().split('T')[0],
-    amount: 150000,
-    depositMethod: 'cash',
-    bankName: 'Guaranty Trust Bank (GTB)',
-    depositorName: 'Samantha Chen',
-    referenceNumber: 'TLR-904128',
-    time: '02:30 PM',
-    notes: 'Midday cash sales banking',
-    createdAt: new Date().toISOString(),
-    recordedBy: 'Samantha Chen',
-  },
-];
-
-const defaultSalesRepDispatches: SalesRepDispatch[] = [
-  {
-    id: 'dsp_sample_1',
-    dispatchNumber: 'DSP-2026-001',
-    repName: 'Ibrahim Babatunde',
-    repPhone: '+234 803 123 4567',
-    dateDispatched: new Date().toISOString().split('T')[0],
-    timeDispatched: '08:30 AM',
-    status: 'active',
-    items: [
-      {
-        itemId: 'sample-p1',
-        sku: 'GEN-OIL-5L',
-        name: 'Generator Engine Oil 5W-40 (5L)',
-        unit: 'Bottle',
-        unitPrice: 14500,
-        unitCost: 11000,
-        quantityTaken: 10,
-        totalValueTaken: 145000,
-        quantityReturned: 0,
-        quantitySold: 0,
-        totalValueSold: 0,
-        totalValueReturned: 0,
-      },
-      {
-        itemId: 'sample-p2',
-        sku: 'PLUG-NGK-4',
-        name: 'NGK Spark Plugs Pack (Set of 4)',
-        unit: 'Pack',
-        unitPrice: 6500,
-        unitCost: 4500,
-        quantityTaken: 6,
-        totalValueTaken: 39000,
-        quantityReturned: 0,
-        quantitySold: 0,
-        totalValueSold: 0,
-        totalValueReturned: 0,
-      },
-    ],
-    totalSumTaken: 184000,
-    totalUnsoldReturnedValue: 0,
-    netSalesDue: 184000,
-    amountRemittedCash: 0,
-    amountRemittedTransfer: 0,
-    amountRemittedPOS: 0,
-    totalAmountRemitted: 0,
-    shortageOrExcess: -184000,
-    deductedStockImmediate: false,
-    dispatchedBy: 'Alex Rivera',
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    notes: 'Outward market sales run around Lagos Island & Ikeja electronics market.',
-  },
-];
+const defaultExpenses: DailyExpense[] = [];
+const defaultBankDeposits: BankDeposit[] = [];
+const defaultSalesRepDispatches: SalesRepDispatch[] = [];
+const defaultCreditPayments: CreditCustomerPayment[] = [];
+const defaultCrateReturns: CrateReturn[] = [];
 
 export default function App() {
+  // Legacy mock IDs to always purge from local storage
+  const MOCK_ITEM_IDS = ['sample-p1', 'sample-p2', 'cof_01', 'cof_02', 'cof_03', 'cof_04', 'app_01', 'app_02', 'app_03', 'nga_01', 'nga_02', 'nga_03', 'nga_04'];
+  const MOCK_EXPENSE_IDS = ['exp-1', 'exp-2', 'exp-3'];
+  const MOCK_DEPOSIT_IDS = ['dep-1'];
+  const MOCK_DISPATCH_IDS = ['dsp_sample_1'];
+  const MOCK_USER_IDS = ['usr_admin_1', 'usr_super_1', 'usr_super_2', 'usr_super_3', 'usr_sales_1'];
+
   // --- Persistent State from LocalStorage ---
   const [items, setItems] = useState<InventoryItem[]>(() => {
     try {
       const saved = localStorage.getItem('win_inv_items');
-      return saved ? JSON.parse(saved) : defaultItems;
+      if (saved) {
+        const parsed: InventoryItem[] = JSON.parse(saved);
+        return parsed.filter((it) => !MOCK_ITEM_IDS.includes(it.id));
+      }
+      return defaultItems;
     } catch {
       return defaultItems;
     }
   });
+  const itemsRef = useRef<InventoryItem[]>(items);
+  itemsRef.current = items;
+  const lastPushedTimestampsRef = useRef<Map<string, string>>(new Map());
+
+  const pushNewerLocalItems = useCallback((newerItems: InventoryItem[]) => {
+    const toPush = newerItems.filter((it) => {
+      const ts = it.updatedAt || '';
+      return ts && lastPushedTimestampsRef.current.get(it.id) !== ts;
+    });
+    if (toPush.length === 0) return;
+    toPush.forEach((it) => {
+      if (it.updatedAt) lastPushedTimestampsRef.current.set(it.id, it.updatedAt);
+    });
+    saveItemsBatchToFirestore(toPush).catch((err) => {
+      // Allow retry if offline/write failed
+      toPush.forEach((it) => {
+        if (lastPushedTimestampsRef.current.get(it.id) === it.updatedAt) {
+          lastPushedTimestampsRef.current.delete(it.id);
+        }
+      });
+      console.warn('[Firestore] Failed to push newer local items:', err);
+    });
+  }, []);
 
   const [movements, setMovements] = useState<StockMovement[]>(() => {
     try {
@@ -223,6 +195,8 @@ export default function App() {
       return defaultSuppliers;
     }
   });
+  const suppliersRef = useRef<Supplier[]>(suppliers);
+  suppliersRef.current = suppliers;
 
   const [orders, setOrders] = useState<PurchaseOrder[]>(() => {
     try {
@@ -232,6 +206,8 @@ export default function App() {
       return defaultPurchaseOrders;
     }
   });
+  const ordersRef = useRef<PurchaseOrder[]>(orders);
+  ordersRef.current = orders;
 
   const [receipts, setReceipts] = useState<ReceiptData[]>(() => {
     try {
@@ -241,11 +217,17 @@ export default function App() {
       return defaultMockReceipts;
     }
   });
+  const receiptsRef = useRef<ReceiptData[]>(receipts);
+  receiptsRef.current = receipts;
 
   const [expenses, setExpenses] = useState<DailyExpense[]>(() => {
     try {
       const saved = localStorage.getItem('win_inv_expenses');
-      return saved ? JSON.parse(saved) : defaultExpenses;
+      if (saved) {
+        const parsed: DailyExpense[] = JSON.parse(saved);
+        return parsed.filter((exp) => !MOCK_EXPENSE_IDS.includes(exp.id));
+      }
+      return defaultExpenses;
     } catch {
       return defaultExpenses;
     }
@@ -254,7 +236,11 @@ export default function App() {
   const [bankDeposits, setBankDeposits] = useState<BankDeposit[]>(() => {
     try {
       const saved = localStorage.getItem('win_inv_bank_deposits');
-      return saved ? JSON.parse(saved) : defaultBankDeposits;
+      if (saved) {
+        const parsed: BankDeposit[] = JSON.parse(saved);
+        return parsed.filter((dep) => !MOCK_DEPOSIT_IDS.includes(dep.id));
+      }
+      return defaultBankDeposits;
     } catch {
       return defaultBankDeposits;
     }
@@ -263,9 +249,31 @@ export default function App() {
   const [salesRepDispatches, setSalesRepDispatches] = useState<SalesRepDispatch[]>(() => {
     try {
       const saved = localStorage.getItem('win_inv_sales_rep_dispatches');
-      return saved ? JSON.parse(saved) : defaultSalesRepDispatches;
+      if (saved) {
+        const parsed: SalesRepDispatch[] = JSON.parse(saved);
+        return parsed.filter((dsp) => !MOCK_DISPATCH_IDS.includes(dsp.id));
+      }
+      return defaultSalesRepDispatches;
     } catch {
       return defaultSalesRepDispatches;
+    }
+  });
+
+  const [creditPayments, setCreditPayments] = useState<CreditCustomerPayment[]>(() => {
+    try {
+      const saved = localStorage.getItem('win_inv_credit_payments');
+      return saved ? JSON.parse(saved) : defaultCreditPayments;
+    } catch {
+      return defaultCreditPayments;
+    }
+  });
+
+  const [crateReturns, setCrateReturns] = useState<CrateReturn[]>(() => {
+    try {
+      const saved = localStorage.getItem('win_inv_crate_returns');
+      return saved ? JSON.parse(saved) : defaultCrateReturns;
+    } catch {
+      return defaultCrateReturns;
     }
   });
 
@@ -274,6 +282,14 @@ export default function App() {
       const saved = localStorage.getItem('win_inv_settings');
       if (saved) {
         const parsed = JSON.parse(saved);
+        if (parsed.companyName === 'Apex Dynamics Logistics') {
+          parsed.companyName = initialSettings.companyName;
+          parsed.warehouseName = initialSettings.warehouseName;
+          parsed.companyAddress = initialSettings.companyAddress;
+          parsed.companyPhone = initialSettings.companyPhone;
+          parsed.companyEmail = initialSettings.companyEmail;
+          parsed.taxId = initialSettings.taxId;
+        }
         if (parsed.currency === 'USD' && parsed.currencySymbol === '$') {
           return { ...parsed, currency: 'NGN', currencySymbol: '₦' };
         }
@@ -284,25 +300,31 @@ export default function App() {
       return initialSettings;
     }
   });
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
 
   const [users, setUsers] = useState<AppUser[]>(() => {
     try {
       const saved = localStorage.getItem('win_inv_users');
       if (saved) {
         const parsed: AppUser[] = JSON.parse(saved);
-        // Ensure admin users have 6-digit PINs (migrate any legacy 4-digit '1234' demo PIN)
-        return parsed.map((u) => {
-          if (u.role === 'admin' && (!u.pin || u.pin === '1234')) {
-            return { ...u, pin: '123456' };
-          }
-          return u;
-        });
+        const nonMockUsers = parsed.filter((u) => !MOCK_USER_IDS.includes(u.id));
+        if (nonMockUsers.length > 0) {
+          return nonMockUsers.map((u) => {
+            if (u.role === 'admin' && (!u.pin || u.pin === '1234')) {
+              return { ...u, pin: '123456' };
+            }
+            return u;
+          });
+        }
       }
       return defaultUsers;
     } catch {
       return defaultUsers;
     }
   });
+  const usersRef = useRef<AppUser[]>(users);
+  usersRef.current = users;
 
   // Cloud Backup Schedule (Daily / Weekly / Monthly / Manual)
   const [cloudSchedule, setCloudSchedule] = useState<CloudBackupSchedule>(() => {
@@ -324,28 +346,64 @@ export default function App() {
     }
   });
 
-  const [currentUser, setCurrentUser] = useState<AppUser | null>(() => {
+  const [isHydratingUsers, setIsHydratingUsers] = useState<boolean>(() => {
     try {
-      const savedId = localStorage.getItem('win_inv_active_user_id');
-      if (savedId === 'locked_session') return null;
-      if (!savedId) return defaultUsers[0];
-      const found = defaultUsers.find((u) => u.id === savedId);
-      return found || defaultUsers[0];
+      return !localStorage.getItem('win_inv_users') && !localStorage.getItem('win_inv_active_user_id');
     } catch {
-      return defaultUsers[0];
+      return false;
     }
   });
 
+  const [currentUser, setCurrentUser] = useState<AppUser | null>(() => {
+    try {
+      const hasLocalUsers = Boolean(localStorage.getItem('win_inv_users'));
+      const savedId = localStorage.getItem('win_inv_active_user_id');
+      if (savedId === 'locked_session') return null;
+
+      if (savedId) {
+        const found = users.find((u) => u.id === savedId);
+        if (found && found.status !== 'inactive') {
+          return found;
+        }
+        // Saved user is missing locally or inactive: require sign-in instead of falling back to Admin
+        return null;
+      }
+
+      // Brand-new device with no local cache: defer login until remote Firestore users finish hydrating
+      if (!hasLocalUsers) {
+        return null;
+      }
+
+      // First-time boot when only the default initial Administrator exists
+      if (users.length === 1 && users[0]?.id === 'usr_admin_default') {
+        return users[0];
+      }
+
+      // When multiple staff accounts exist and no active session ID is stored, prompt sign-in
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
+  const currentUserRef = useRef<AppUser | null>(currentUser);
+  currentUserRef.current = currentUser;
+
   const isAdmin = currentUser?.role === 'admin';
 
-  // Track deleted record IDs so real-time Firestore listeners do not resurrect deleted records
+  // Track deleted record IDs so real-time Firestore listeners do not resurrect deleted or purged records
   const deletedIdsRef = useRef<Set<string>>(
     (() => {
       try {
         const saved = localStorage.getItem('win_inv_deleted_ids');
-        return saved ? new Set<string>(JSON.parse(saved)) : new Set<string>();
+        const initialSet = saved ? new Set<string>(JSON.parse(saved)) : new Set<string>();
+        // Add known mock IDs to deleted set to prevent any remote Firestore sync from resurrecting them
+        [...MOCK_ITEM_IDS, ...MOCK_EXPENSE_IDS, ...MOCK_DEPOSIT_IDS, ...MOCK_DISPATCH_IDS].forEach((id) =>
+          initialSet.add(id)
+        );
+        return initialSet;
       } catch {
-        return new Set<string>();
+        return new Set<string>([...MOCK_ITEM_IDS, ...MOCK_EXPENSE_IDS, ...MOCK_DEPOSIT_IDS, ...MOCK_DISPATCH_IDS]);
       }
     })()
   );
@@ -356,6 +414,30 @@ export default function App() {
       localStorage.setItem('win_inv_deleted_ids', JSON.stringify(Array.from(deletedIdsRef.current)));
     } catch {}
   }, []);
+
+  // Persistent Offline Cache & Outbox Sync State
+  const [lastSyncTime, setLastSyncTime] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(LAST_SYNC_CHECK_STORAGE_KEY);
+      return saved || getSyncedNowIso();
+    } catch {
+      return getSyncedNowIso();
+    }
+  });
+  const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
+  const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState<number>(() => getPendingOutboxCount());
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+  const isSyncingCloudRef = useRef<boolean>(false);
+  const lastSyncTimeRef = useRef<string>(lastSyncTime);
+  lastSyncTimeRef.current = lastSyncTime;
+  const enableSoundEffectsRef = useRef<boolean>(settings.enableSoundEffects);
+  enableSoundEffectsRef.current = settings.enableSoundEffects;
+  const lastPushedReceiptsRef = useRef<Map<string, string>>(new Map());
+  const lastPushedOrdersRef = useRef<Map<string, string>>(new Map());
+  const lastPushedSuppliersRef = useRef<Map<string, string>>(new Map());
 
   // Sync state to LocalStorage
   useEffect(() => {
@@ -391,6 +473,14 @@ export default function App() {
   }, [salesRepDispatches]);
 
   useEffect(() => {
+    localStorage.setItem('win_inv_credit_payments', JSON.stringify(creditPayments));
+  }, [creditPayments]);
+
+  useEffect(() => {
+    localStorage.setItem('win_inv_crate_returns', JSON.stringify(crateReturns));
+  }, [crateReturns]);
+
+  useEffect(() => {
     localStorage.setItem('win_inv_users', JSON.stringify(users));
   }, [users]);
 
@@ -402,32 +492,95 @@ export default function App() {
     localStorage.setItem('win_inv_cloud_backups', JSON.stringify(cloudSnapshots));
   }, [cloudSnapshots]);
 
+  // On a fresh device without local staff cache, hydrate staff users from Firestore before deciding login vs lock screen
   useEffect(() => {
+    if (!isHydratingUsers) return;
+    let cancelled = false;
+
+    const hydrate = async () => {
+      try {
+        const timeoutPromise = new Promise<AppUser[] | null>((resolve) =>
+          setTimeout(() => resolve(null), 2500)
+        );
+        const remote = await Promise.race([fetchRemoteUsers(), timeoutPromise]);
+        if (cancelled) return;
+
+        if (remote && remote.length > 0) {
+          const validRemote = remote.filter(
+            (u) => !MOCK_USER_IDS.includes(u.id) && !deletedIdsRef.current.has(u.id)
+          );
+          if (validRemote.length > 0) {
+            usersRef.current = validRemote;
+            setUsers(validRemote);
+            try {
+              localStorage.setItem('win_inv_users', JSON.stringify(validRemote));
+            } catch {}
+            // Keep currentUser as null so AuthLockScreen prompts PIN sign-in for Admin 1, Admin 2, or staff
+            setIsHydratingUsers(false);
+            return;
+          }
+        }
+
+        // Brand-new store with no remote staff in Firestore yet, or offline fallback
+        if (usersRef.current.length === 1 && usersRef.current[0]?.id === 'usr_admin_default') {
+          setCurrentUser(usersRef.current[0]);
+          if (remote !== null) {
+            uploadAllUsersToFirestore(usersRef.current).catch(() => {});
+          }
+        }
+      } catch {
+        if (!cancelled && usersRef.current.length === 1 && usersRef.current[0]?.id === 'usr_admin_default') {
+          setCurrentUser(usersRef.current[0]);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsHydratingUsers(false);
+        }
+      }
+    };
+
+    hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [isHydratingUsers]);
+
+  useEffect(() => {
+    if (isHydratingUsers) return;
     if (currentUser) {
       localStorage.setItem('win_inv_active_user_id', currentUser.id);
-      upsertActiveDeviceSession(currentUser, 'online').catch(() => {});
+      localStorage.setItem('win_inv_last_user_id', currentUser.id);
+      upsertActiveDeviceSession(currentUser, 'online', undefined, true).catch(() => {});
     } else {
       localStorage.setItem('win_inv_active_user_id', 'locked_session');
-      upsertActiveDeviceSession(null, 'offline').catch(() => {});
+      upsertActiveDeviceSession(null, 'offline', undefined, true).catch(() => {});
     }
-  }, [currentUser]);
+  }, [currentUser, isHydratingUsers]);
 
-  // Periodic 2-minute heartbeat + beforeunload offline update + remote force-logout listener
+  // Periodic 4-minute throttled heartbeat + beforeunload offline update + single-doc remote revocation listener
+  const currentUserId = currentUser?.id || null;
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUserId) return;
 
     const heartbeatInterval = setInterval(() => {
-      upsertActiveDeviceSession(currentUser, 'online').catch(() => {});
-    }, 2 * 60 * 1000);
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
+        upsertActiveDeviceSession(activeUser, 'online').catch(() => {});
+      }
+    }, 4 * 60 * 1000);
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
-        upsertActiveDeviceSession(currentUser, 'online').catch(() => {});
+        const activeUser = currentUserRef.current;
+        if (activeUser) {
+          upsertActiveDeviceSession(activeUser, 'online').catch(() => {});
+        }
       }
     };
 
     const handleBeforeUnload = () => {
-      upsertActiveDeviceSession(currentUser, 'offline').catch(() => {});
+      const activeUser = currentUserRef.current;
+      upsertActiveDeviceSession(activeUser, 'offline', undefined, true).catch(() => {});
     };
 
     window.addEventListener('focus', handleVisibilityOrFocus);
@@ -436,8 +589,7 @@ export default function App() {
 
     const localDevId = getOrCreateLocalDeviceId();
     let ignoreInitialRevoked = true;
-    const unsubDevices = subscribeToActiveDevices((devices) => {
-      const mySession = devices.find((d) => d.id === localDevId);
+    const unsubLocalDevice = subscribeToLocalDeviceSession(localDevId, (mySession) => {
       if (ignoreInitialRevoked) {
         ignoreInitialRevoked = false;
         return;
@@ -452,9 +604,9 @@ export default function App() {
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      unsubDevices();
+      unsubLocalDevice();
     };
-  }, [currentUser]);
+  }, [currentUserId]);
 
   useEffect(() => {
     localStorage.setItem('win_inv_settings', JSON.stringify(settings));
@@ -501,29 +653,30 @@ export default function App() {
 
     const unsubscribe = subscribeToRemoteItems((remoteItems) => {
       if (remoteItems && remoteItems.length > 0) {
-        setItems((currentItems) => {
-          const map = new Map<string, InventoryItem>();
-          currentItems.forEach((it) => {
-            if (!deletedIdsRef.current.has(it.id)) {
-              map.set(it.id, it);
-            }
-          });
+        const pendingItemIds = getPendingOutboxDocIds('items');
+        const { localNewerItems } = mergeRemoteItemsByTimestamp(
+          itemsRef.current,
+          remoteItems,
+          deletedIdsRef.current,
+          pendingItemIds
+        );
+        if (localNewerItems.length > 0) {
+          pushNewerLocalItems(localNewerItems);
+        }
 
-          let hasChanges = false;
-          remoteItems.forEach((remote) => {
-            if (deletedIdsRef.current.has(remote.id)) return;
-            const existing = map.get(remote.id);
-            if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
-              map.set(remote.id, remote);
-              hasChanges = true;
-            }
-          });
+        setItems((currentItems) => {
+          const { merged, hasChanges } = mergeRemoteItemsByTimestamp(
+            currentItems,
+            remoteItems,
+            deletedIdsRef.current,
+            pendingItemIds
+          );
 
           if (hasChanges) {
-            const merged = Array.from(map.values());
             try {
               localStorage.setItem('win_inv_items', JSON.stringify(merged));
             } catch {}
+            itemsRef.current = merged;
             return merged;
           }
           return currentItems;
@@ -533,6 +686,7 @@ export default function App() {
 
     const unsubExpenses = subscribeToRemoteExpenses((remoteExpenses) => {
       if (remoteExpenses && remoteExpenses.length > 0) {
+        const pendingExpIds = getPendingOutboxDocIds('expenses');
         setExpenses((currentExpenses) => {
           const map = new Map<string, DailyExpense>();
           currentExpenses.forEach((e) => {
@@ -543,7 +697,7 @@ export default function App() {
 
           let hasChanges = false;
           remoteExpenses.forEach((remote) => {
-            if (deletedIdsRef.current.has(remote.id)) return;
+            if (deletedIdsRef.current.has(remote.id) || pendingExpIds.has(remote.id)) return;
             const existing = map.get(remote.id);
             if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
               map.set(remote.id, remote);
@@ -565,6 +719,7 @@ export default function App() {
 
     const unsubDeposits = subscribeToRemoteDeposits((remoteDeposits) => {
       if (remoteDeposits && remoteDeposits.length > 0) {
+        const pendingDepIds = getPendingOutboxDocIds('bank_deposits');
         setBankDeposits((currentDeposits) => {
           const map = new Map<string, BankDeposit>();
           currentDeposits.forEach((d) => {
@@ -575,7 +730,7 @@ export default function App() {
 
           let hasChanges = false;
           remoteDeposits.forEach((remote) => {
-            if (deletedIdsRef.current.has(remote.id)) return;
+            if (deletedIdsRef.current.has(remote.id) || pendingDepIds.has(remote.id)) return;
             const existing = map.get(remote.id);
             if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
               map.set(remote.id, remote);
@@ -597,6 +752,7 @@ export default function App() {
 
     const unsubDispatches = subscribeToRemoteDispatches((remoteDispatches) => {
       if (remoteDispatches && remoteDispatches.length > 0) {
+        const pendingDispIds = getPendingOutboxDocIds('sales_rep_dispatches');
         setSalesRepDispatches((currentDispatches) => {
           const map = new Map<string, SalesRepDispatch>();
           currentDispatches.forEach((d) => {
@@ -607,7 +763,7 @@ export default function App() {
 
           let hasChanges = false;
           remoteDispatches.forEach((remote) => {
-            if (deletedIdsRef.current.has(remote.id)) return;
+            if (deletedIdsRef.current.has(remote.id) || pendingDispIds.has(remote.id)) return;
             const existing = map.get(remote.id);
             if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
               map.set(remote.id, remote);
@@ -627,13 +783,506 @@ export default function App() {
       }
     });
 
+    const unsubCreditPayments = subscribeToRemoteCreditPayments((remotePayments) => {
+      if (remotePayments && remotePayments.length > 0) {
+        const pendingPayIds = getPendingOutboxDocIds('credit_payments');
+        setCreditPayments((currentPayments) => {
+          const map = new Map<string, CreditCustomerPayment>();
+          currentPayments.forEach((p) => {
+            if (!deletedIdsRef.current.has(p.id)) {
+              map.set(p.id, p);
+            }
+          });
+
+          let hasChanges = false;
+          remotePayments.forEach((remote) => {
+            if (deletedIdsRef.current.has(remote.id) || pendingPayIds.has(remote.id)) return;
+            const existing = map.get(remote.id);
+            if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+            }
+          });
+
+          if (hasChanges) {
+            const merged = Array.from(map.values());
+            try {
+              localStorage.setItem('win_inv_credit_payments', JSON.stringify(merged));
+            } catch {}
+            return merged;
+          }
+          return currentPayments;
+        });
+      }
+    });
+
+    const unsubCrateReturns = subscribeToRemoteCrateReturns((remoteReturns) => {
+      if (remoteReturns && remoteReturns.length > 0) {
+        const pendingCrateIds = getPendingOutboxDocIds('crate_returns');
+        setCrateReturns((currentReturns) => {
+          const map = new Map<string, CrateReturn>();
+          currentReturns.forEach((r) => {
+            if (!deletedIdsRef.current.has(r.id)) {
+              map.set(r.id, r);
+            }
+          });
+
+          let hasChanges = false;
+          remoteReturns.forEach((remote) => {
+            if (deletedIdsRef.current.has(remote.id) || pendingCrateIds.has(remote.id)) return;
+            const existing = map.get(remote.id);
+            if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+            }
+          });
+
+          if (hasChanges) {
+            const merged = Array.from(map.values());
+            try {
+              localStorage.setItem('win_inv_crate_returns', JSON.stringify(merged));
+            } catch {}
+            return merged;
+          }
+          return currentReturns;
+        });
+      }
+    });
+
+    const toMillis = (iso?: string): number => {
+      if (!iso) return 0;
+      const ms = Date.parse(iso);
+      return Number.isNaN(ms) ? 0 : ms;
+    };
+
+    const unsubMovements = subscribeToRemoteMovements((remoteMovements) => {
+      if (remoteMovements && remoteMovements.length > 0) {
+        const pendingMovIds = getPendingOutboxDocIds('stock_movements');
+        setMovements((currentMovements) => {
+          const map = new Map<string, StockMovement>();
+          currentMovements.forEach((m) => {
+            if (!deletedIdsRef.current.has(m.id)) {
+              map.set(m.id, m);
+            }
+          });
+
+          let hasChanges = false;
+          remoteMovements.forEach((remote) => {
+            if (deletedIdsRef.current.has(remote.id) || pendingMovIds.has(remote.id)) return;
+            const existing = map.get(remote.id);
+            if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+            }
+          });
+
+          if (hasChanges) {
+            const merged = Array.from(map.values()).sort(
+              (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+            );
+            try {
+              localStorage.setItem('win_inv_movements', JSON.stringify(merged));
+            } catch {}
+            return merged;
+          }
+          return currentMovements;
+        });
+      }
+    });
+
+    const unsubReceipts = subscribeToRemoteReceipts((remoteReceipts) => {
+      if (remoteReceipts && remoteReceipts.length > 0) {
+        const pendingRecIds = getPendingOutboxDocIds('receipts');
+        const localNewerReceipts: ReceiptData[] = [];
+        const remoteMap = new Map<string, ReceiptData>();
+        remoteReceipts.forEach((r) => remoteMap.set(r.id, r));
+        receiptsRef.current.forEach((localRec) => {
+          if (deletedIdsRef.current.has(localRec.id) || pendingRecIds.has(localRec.id)) return;
+          const remoteRec = remoteMap.get(localRec.id);
+          if (remoteRec) {
+            const localMs = toMillis(localRec.updatedAt || localRec.date);
+            const remoteMs = toMillis(remoteRec.updatedAt || remoteRec.date);
+            if (localMs > remoteMs) {
+              localNewerReceipts.push(localRec);
+            }
+          }
+        });
+        localNewerReceipts.forEach((rec) => {
+          const ts = rec.updatedAt || rec.date || '';
+          if (!ts || lastPushedReceiptsRef.current.get(rec.id) === ts) return;
+          lastPushedReceiptsRef.current.set(rec.id, ts);
+          saveReceiptToFirestore(rec).catch(() => {
+            if (lastPushedReceiptsRef.current.get(rec.id) === ts) {
+              lastPushedReceiptsRef.current.delete(rec.id);
+            }
+          });
+        });
+
+        setReceipts((currentReceipts) => {
+          const map = new Map<string, ReceiptData>();
+          currentReceipts.forEach((r) => {
+            if (!deletedIdsRef.current.has(r.id)) {
+              map.set(r.id, r);
+            }
+          });
+
+          let hasChanges = false;
+          remoteReceipts.forEach((remote) => {
+            if (deletedIdsRef.current.has(remote.id) || pendingRecIds.has(remote.id)) return;
+            const existing = map.get(remote.id);
+            if (!existing) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+              return;
+            }
+            const localMs = toMillis(existing.updatedAt || existing.date);
+            const remoteMs = toMillis(remote.updatedAt || remote.date);
+            if (remoteMs > localMs || (remoteMs === localMs && JSON.stringify(existing) !== JSON.stringify(remote) && !existing.updatedAt)) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+            }
+          });
+
+          if (hasChanges) {
+            const merged = Array.from(map.values()).sort(
+              (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+            );
+            try {
+              localStorage.setItem('win_inv_receipts', JSON.stringify(merged));
+            } catch {}
+            receiptsRef.current = merged;
+            return merged;
+          }
+          return currentReceipts;
+        });
+      }
+    });
+
+    const unsubOrders = subscribeToRemotePurchaseOrders((remoteOrders) => {
+      if (remoteOrders && remoteOrders.length > 0) {
+        const pendingPoIds = getPendingOutboxDocIds('purchase_orders');
+        const localNewerOrders: PurchaseOrder[] = [];
+        const remoteMap = new Map<string, PurchaseOrder>();
+        remoteOrders.forEach((o) => remoteMap.set(o.id, o));
+        ordersRef.current.forEach((localPo) => {
+          if (deletedIdsRef.current.has(localPo.id) || pendingPoIds.has(localPo.id)) return;
+          const remotePo = remoteMap.get(localPo.id);
+          if (remotePo) {
+            const localMs = toMillis(localPo.updatedAt || localPo.receivedDate || localPo.orderDate);
+            const remoteMs = toMillis(remotePo.updatedAt || remotePo.receivedDate || remotePo.orderDate);
+            if (localMs > remoteMs) {
+              localNewerOrders.push(localPo);
+            }
+          }
+        });
+        localNewerOrders.forEach((po) => {
+          const ts = po.updatedAt || po.receivedDate || po.orderDate || '';
+          if (!ts || lastPushedOrdersRef.current.get(po.id) === ts) return;
+          lastPushedOrdersRef.current.set(po.id, ts);
+          savePurchaseOrderToFirestore(po).catch(() => {
+            if (lastPushedOrdersRef.current.get(po.id) === ts) {
+              lastPushedOrdersRef.current.delete(po.id);
+            }
+          });
+        });
+
+        setOrders((currentOrders) => {
+          const map = new Map<string, PurchaseOrder>();
+          currentOrders.forEach((o) => {
+            if (!deletedIdsRef.current.has(o.id)) {
+              map.set(o.id, o);
+            }
+          });
+
+          let hasChanges = false;
+          remoteOrders.forEach((remote) => {
+            if (deletedIdsRef.current.has(remote.id) || pendingPoIds.has(remote.id)) return;
+            const existing = map.get(remote.id);
+            if (!existing) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+              return;
+            }
+            const localMs = toMillis(existing.updatedAt || existing.receivedDate || existing.orderDate);
+            const remoteMs = toMillis(remote.updatedAt || remote.receivedDate || remote.orderDate);
+            if (remoteMs > localMs || (remoteMs === localMs && JSON.stringify(existing) !== JSON.stringify(remote) && !existing.updatedAt)) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+            }
+          });
+
+          if (hasChanges) {
+            const merged = Array.from(map.values()).sort(
+              (a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime()
+            );
+            try {
+              localStorage.setItem('win_inv_orders', JSON.stringify(merged));
+            } catch {}
+            ordersRef.current = merged;
+            return merged;
+          }
+          return currentOrders;
+        });
+      }
+    });
+
+    const unsubSuppliers = subscribeToRemoteSuppliers((remoteSuppliers) => {
+      if (remoteSuppliers && remoteSuppliers.length > 0) {
+        const pendingSupIds = getPendingOutboxDocIds('suppliers');
+        const localNewerSuppliers: Supplier[] = [];
+        const remoteMap = new Map<string, Supplier>();
+        remoteSuppliers.forEach((s) => remoteMap.set(s.id, s));
+        suppliersRef.current.forEach((localSup) => {
+          if (deletedIdsRef.current.has(localSup.id) || pendingSupIds.has(localSup.id)) return;
+          const remoteSup = remoteMap.get(localSup.id);
+          if (remoteSup) {
+            const localMs = toMillis(localSup.updatedAt);
+            const remoteMs = toMillis(remoteSup.updatedAt);
+            if (localMs > remoteMs) {
+              localNewerSuppliers.push(localSup);
+            }
+          }
+        });
+        localNewerSuppliers.forEach((sup) => {
+          const ts = sup.updatedAt || '';
+          if (!ts || lastPushedSuppliersRef.current.get(sup.id) === ts) return;
+          lastPushedSuppliersRef.current.set(sup.id, ts);
+          saveSupplierToFirestore(sup).catch(() => {
+            if (lastPushedSuppliersRef.current.get(sup.id) === ts) {
+              lastPushedSuppliersRef.current.delete(sup.id);
+            }
+          });
+        });
+
+        setSuppliers((currentSuppliers) => {
+          const map = new Map<string, Supplier>();
+          currentSuppliers.forEach((s) => {
+            if (!deletedIdsRef.current.has(s.id)) {
+              map.set(s.id, s);
+            }
+          });
+
+          let hasChanges = false;
+          remoteSuppliers.forEach((remote) => {
+            if (deletedIdsRef.current.has(remote.id) || pendingSupIds.has(remote.id)) return;
+            const existing = map.get(remote.id);
+            if (!existing) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+              return;
+            }
+            const localMs = toMillis(existing.updatedAt);
+            const remoteMs = toMillis(remote.updatedAt);
+            if (remoteMs > localMs || (remoteMs === localMs && JSON.stringify(existing) !== JSON.stringify(remote) && !existing.updatedAt)) {
+              map.set(remote.id, remote);
+              hasChanges = true;
+            }
+          });
+
+          if (hasChanges) {
+            const merged = Array.from(map.values());
+            try {
+              localStorage.setItem('win_inv_suppliers', JSON.stringify(merged));
+            } catch {}
+            suppliersRef.current = merged;
+            return merged;
+          }
+          return currentSuppliers;
+        });
+      }
+    });
+
+    const unsubStoreSettings = subscribeToStoreSettings((remoteSettings) => {
+      setSettings((currentSettings) => {
+        const localMs = toMillis(currentSettings.updatedAt);
+        const remoteMs = toMillis(remoteSettings.updatedAt);
+        if (currentSettings.updatedAt && remoteSettings.updatedAt && localMs > remoteMs) {
+          return currentSettings;
+        }
+        const candidate: AppSettings = {
+          ...currentSettings,
+          ...remoteSettings,
+          theme: currentSettings.theme,
+        };
+        if (JSON.stringify(candidate) !== JSON.stringify(currentSettings)) {
+          try {
+            localStorage.setItem('win_inv_settings', JSON.stringify(candidate));
+          } catch {}
+          settingsRef.current = candidate;
+          return candidate;
+        }
+        return currentSettings;
+      });
+    });
+
+    const unsubUsers = subscribeToRemoteUsers((remoteUsers) => {
+      const validRemote = remoteUsers.filter(
+        (u) => !MOCK_USER_IDS.includes(u.id) && !deletedIdsRef.current.has(u.id)
+      );
+      if (validRemote.length === 0) return;
+
+      const currentUsers = usersRef.current;
+      const map = new Map<string, AppUser>();
+      currentUsers.forEach((u) => {
+        if (!MOCK_USER_IDS.includes(u.id) && !deletedIdsRef.current.has(u.id)) {
+          map.set(u.id, u);
+        }
+      });
+
+      let hasChanges = false;
+      const missingFromRemote: AppUser[] = [];
+      const remoteIds = new Set(validRemote.map((u) => u.id));
+
+      currentUsers.forEach((localUser) => {
+        if (
+          !MOCK_USER_IDS.includes(localUser.id) &&
+          !deletedIdsRef.current.has(localUser.id) &&
+          !remoteIds.has(localUser.id)
+        ) {
+          missingFromRemote.push(localUser);
+        }
+      });
+
+      validRemote.forEach((remote) => {
+        const existing = map.get(remote.id);
+        if (!existing || JSON.stringify(existing) !== JSON.stringify(remote)) {
+          map.set(remote.id, remote);
+          hasChanges = true;
+        }
+      });
+
+      if (missingFromRemote.length > 0) {
+        uploadAllUsersToFirestore(missingFromRemote).catch(() => {});
+      }
+
+      if (hasChanges) {
+        const merged = Array.from(map.values());
+        try {
+          localStorage.setItem('win_inv_users', JSON.stringify(merged));
+        } catch {}
+        usersRef.current = merged;
+        setUsers(merged);
+        setCurrentUser((active) => {
+          if (!active) return null;
+          const updatedActive = merged.find((u) => u.id === active.id);
+          if (!updatedActive || updatedActive.status === 'inactive') {
+            return null;
+          }
+          return JSON.stringify(updatedActive) !== JSON.stringify(active) ? updatedActive : active;
+        });
+      }
+    });
+
     return () => {
       unsubscribe();
       unsubExpenses();
       unsubDeposits();
       unsubDispatches();
+      unsubCreditPayments();
+      unsubCrateReturns();
+      unsubMovements();
+      unsubReceipts();
+      unsubOrders();
+      unsubSuppliers();
+      unsubStoreSettings();
+      unsubUsers();
     };
   }, []);
+
+  // --- Manual Cloud Verification & Persistent Offline Outbox Auto-Flush (Zero Polling) ---
+  const handleSyncNow = useCallback(async (isSilent = false) => {
+    if (isSyncingCloudRef.current) return;
+    isSyncingCloudRef.current = true;
+    setIsSyncingCloud(true);
+    try {
+      const flushResult = await flushOfflineOutbox();
+      if (!flushResult.offline) {
+        const conn = isSilent ? { success: true } : await testFirestoreConnection();
+        if (conn.success) {
+          const nowIso = getSyncedNowIso();
+          lastSyncTimeRef.current = nowIso;
+          setLastSyncTime(nowIso);
+          try {
+            localStorage.setItem(LAST_SYNC_CHECK_STORAGE_KEY, nowIso);
+          } catch {}
+          setIsOnline(true);
+        }
+      } else {
+        setIsOnline(false);
+      }
+
+      if (!isSilent) {
+        if (flushResult.offline) {
+          setSyncToast(
+            flushResult.remaining > 0
+              ? `Offline: ${flushResult.remaining} queued change(s) saved safely on disk`
+              : 'Offline mode: Real-time sync will resume automatically online'
+          );
+        } else if (flushResult.flushed > 0) {
+          if (enableSoundEffectsRef.current) sound.playSuccessChime();
+          setSyncToast(`Synced ${flushResult.flushed} offline change(s) to cloud`);
+        } else {
+          if (enableSoundEffectsRef.current) sound.playScanBeep();
+          setSyncToast('Cloud Sync Live (0 pending offline writes)');
+        }
+        setTimeout(() => setSyncToast(null), 3000);
+      }
+    } catch (err) {
+      console.warn('[Firestore] Outbox sync error:', err);
+      if (!isSilent) {
+        setSyncToast('Offline mode: Changes remain queued safely on disk');
+        setTimeout(() => setSyncToast(null), 3000);
+      }
+    } finally {
+      isSyncingCloudRef.current = false;
+      setIsSyncingCloud(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsubOutbox = subscribeToOfflineOutbox((ops) => {
+      setPendingOutboxCount(ops.length);
+    });
+
+    // Flush any pending offline operations persisted across app restarts
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      flushOfflineOutbox()
+        .then((res) => {
+          if (res.flushed > 0) {
+            const nowIso = getSyncedNowIso();
+            lastSyncTimeRef.current = nowIso;
+            setLastSyncTime(nowIso);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      handleSyncNow(true);
+    };
+
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    // Lightweight retry only when pending offline writes exist and connection is available (0 cost when queue is empty)
+    const pendingRetryInterval = setInterval(() => {
+      if (getPendingOutboxCount() > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        flushOfflineOutbox().catch(() => {});
+      }
+    }, 30 * 1000);
+
+    return () => {
+      unsubOutbox();
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      clearInterval(pendingRetryInterval);
+    };
+  }, [handleSyncNow]);
 
   // --- UI Navigation & State ---
   const [currentTab, setCurrentTab] = useState<ViewTab>('dashboard');
@@ -652,6 +1301,7 @@ export default function App() {
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
   const [selectedReceiptForPrint, setSelectedReceiptForPrint] = useState<ReceiptData | null>(null);
   const [isPOSModalOpen, setIsPOSModalOpen] = useState(false);
+  const [isCrateReturnModalOpen, setIsCrateReturnModalOpen] = useState(false);
 
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -675,9 +1325,15 @@ export default function App() {
   };
 
   const handleSavePassword = (userId: string, newPass: string) => {
-    setUsers((prev) =>
-      prev.map((u) => (u.id === userId ? { ...u, pin: newPass } : u))
+    const updatedUsers = usersRef.current.map((u) =>
+      u.id === userId ? { ...u, pin: newPass } : u
     );
+    usersRef.current = updatedUsers;
+    setUsers(updatedUsers);
+    const changedUser = updatedUsers.find((u) => u.id === userId);
+    if (changedUser) {
+      saveUserToFirestore(changedUser).catch(() => {});
+    }
     if (currentUser?.id === userId) {
       setCurrentUser((prev) => (prev ? { ...prev, pin: newPass } : null));
     }
@@ -706,28 +1362,38 @@ export default function App() {
 
   // --- Item Handlers ---
   const handleSaveItem = (savedItem: InventoryItem) => {
-    const existingIndex = items.findIndex((i) => i.id === savedItem.id);
+    const itemToPersist: InventoryItem = {
+      ...savedItem,
+      updatedAt: savedItem.updatedAt || getSyncedNowIso(),
+    };
+    const currentItems = itemsRef.current;
+    const existingIndex = currentItems.findIndex((i) => i.id === itemToPersist.id);
     if (existingIndex >= 0) {
-      setItems((prev) => prev.map((i) => (i.id === savedItem.id ? savedItem : i)));
+      const nextItems = currentItems.map((i) => (i.id === itemToPersist.id ? itemToPersist : i));
+      itemsRef.current = nextItems;
+      setItems(nextItems);
     } else {
       if (!isAdmin) {
-        alert('Permission Denied: Only Administrators can create new inventory items.');
+        setSyncToast('Permission Denied: Only Administrators can create new inventory items.');
+        setTimeout(() => setSyncToast(null), 3500);
         return;
       }
-      setItems((prev) => [savedItem, ...prev]);
+      const nextItems = [itemToPersist, ...currentItems];
+      itemsRef.current = nextItems;
+      setItems(nextItems);
       // Log initial movement
-      if (savedItem.quantity > 0) {
+      if (itemToPersist.quantity > 0) {
         const initialMov: StockMovement = {
           id: 'mov_' + Math.random().toString(36).substring(2, 9),
-          itemId: savedItem.id,
-          itemSku: savedItem.sku,
-          itemName: savedItem.name,
+          itemId: itemToPersist.id,
+          itemSku: itemToPersist.sku,
+          itemName: itemToPersist.name,
           type: 'in_adjustment',
-          quantityDelta: savedItem.quantity,
+          quantityDelta: itemToPersist.quantity,
           previousQuantity: 0,
-          newQuantity: savedItem.quantity,
-          unitCost: savedItem.unitCost,
-          timestamp: new Date().toISOString(),
+          newQuantity: itemToPersist.quantity,
+          unitCost: itemToPersist.unitCost,
+          timestamp: getSyncedNowIso(),
           operator: currentUser ? `${currentUser.name} (${currentUser.role})` : 'System Admin',
           reason: 'Initial stock intake on catalog creation',
         };
@@ -737,7 +1403,7 @@ export default function App() {
     }
 
     // Persist to Cloud Firestore
-    saveItemToFirestore(savedItem).catch((err) => {
+    saveItemToFirestore(itemToPersist).catch((err) => {
       console.warn('[Firestore] Sync save error:', err);
     });
 
@@ -767,12 +1433,16 @@ export default function App() {
   const handleDeleteMovement = (movementId: string) => {
     markIdDeleted(movementId);
     setMovements((prev) => prev.filter((m) => m.id !== movementId));
+    deleteMovementFromFirestore(movementId).catch(() => {});
   };
 
   // --- Receipt Deletion ---
   const handleDeleteReceipt = (receiptId: string) => {
     markIdDeleted(receiptId);
-    setReceipts((prev) => prev.filter((r) => r.id !== receiptId));
+    const nextReceipts = receiptsRef.current.filter((r) => r.id !== receiptId);
+    receiptsRef.current = nextReceipts;
+    setReceipts(nextReceipts);
+    deleteReceiptFromFirestore(receiptId).catch(() => {});
   };
 
   // --- Daily Expense Handlers ---
@@ -781,7 +1451,7 @@ export default function App() {
     const newExpense: DailyExpense = {
       ...newExpData,
       id,
-      createdAt: new Date().toISOString(),
+      createdAt: getSyncedNowIso(),
     };
     setExpenses((prev) => [newExpense, ...prev]);
     saveExpenseToFirestore(newExpense);
@@ -800,7 +1470,7 @@ export default function App() {
     const newDeposit: BankDeposit = {
       ...newDepData,
       id,
-      createdAt: new Date().toISOString(),
+      createdAt: getSyncedNowIso(),
     };
     setBankDeposits((prev) => [newDeposit, ...prev]);
     saveDepositToFirestore(newDeposit);
@@ -813,13 +1483,143 @@ export default function App() {
     deleteDepositFromFirestore(depositId);
   };
 
+  // --- Credit Customer Debt Repayment Handlers (Strictly debt recovery, no tips) ---
+  const handleAddCreditPayment = (newPayData: Omit<CreditCustomerPayment, 'id' | 'createdAt'>) => {
+    const id = 'cr_pay_' + Math.random().toString(36).substring(2, 9);
+    const newPayment: CreditCustomerPayment = {
+      ...newPayData,
+      id,
+      createdAt: getSyncedNowIso(),
+    };
+
+    setCreditPayments((prev) => {
+      const updated = [newPayment, ...prev];
+      try {
+        localStorage.setItem('win_inv_credit_payments', JSON.stringify(updated));
+      } catch {}
+      return updated;
+    });
+
+    saveCreditPaymentToFirestore(newPayment);
+
+    // If linked to a credit receipt, update that receipt's amountPaid and remaining balanceDue
+    if (newPayData.receiptId) {
+      const nowIso = getSyncedNowIso();
+      let updatedLinkedReceipt: ReceiptData | null = null;
+      const updatedReceipts = receiptsRef.current.map((r) => {
+        if (r.id === newPayData.receiptId) {
+          const prevPaid = Number(r.amountPaid || 0);
+          const newPaid = prevPaid + newPayData.amount;
+          const prevBalance = r.balanceDue !== undefined ? Number(r.balanceDue) : Number(r.grandTotal);
+          const newBalance = Math.max(0, prevBalance - newPayData.amount);
+          updatedLinkedReceipt = {
+            ...r,
+            amountPaid: newPaid,
+            balanceDue: newBalance,
+            updatedAt: nowIso,
+          };
+          return updatedLinkedReceipt;
+        }
+        return r;
+      });
+      receiptsRef.current = updatedReceipts;
+      setReceipts(updatedReceipts);
+      try {
+        localStorage.setItem('win_inv_receipts', JSON.stringify(updatedReceipts));
+      } catch {}
+      if (updatedLinkedReceipt) {
+        saveReceiptToFirestore(updatedLinkedReceipt).catch(() => {});
+      }
+    }
+
+    if (settings.enableSoundEffects) {
+      sound.playSuccessChime();
+    }
+  };
+
+  const handleDeleteCreditPayment = (paymentId: string) => {
+    markIdDeleted(paymentId);
+    const target = creditPayments.find((p) => p.id === paymentId);
+
+    setCreditPayments((prev) => {
+      const updated = prev.filter((p) => p.id !== paymentId);
+      try {
+        localStorage.setItem('win_inv_credit_payments', JSON.stringify(updated));
+      } catch {}
+      return updated;
+    });
+
+    deleteCreditPaymentFromFirestore(paymentId);
+
+    // If payment was linked to a receipt, revert the balance due
+    if (target?.receiptId) {
+      const nowIso = getSyncedNowIso();
+      let updatedLinkedReceipt: ReceiptData | null = null;
+      const updatedReceipts = receiptsRef.current.map((r) => {
+        if (r.id === target.receiptId) {
+          const prevPaid = Number(r.amountPaid || 0);
+          const newPaid = Math.max(0, prevPaid - target.amount);
+          const prevBalance = r.balanceDue !== undefined ? Number(r.balanceDue) : 0;
+          const newBalance = prevBalance + target.amount;
+          updatedLinkedReceipt = {
+            ...r,
+            amountPaid: newPaid,
+            balanceDue: newBalance,
+            updatedAt: nowIso,
+          };
+          return updatedLinkedReceipt;
+        }
+        return r;
+      });
+      receiptsRef.current = updatedReceipts;
+      setReceipts(updatedReceipts);
+      try {
+        localStorage.setItem('win_inv_receipts', JSON.stringify(updatedReceipts));
+      } catch {}
+      if (updatedLinkedReceipt) {
+        saveReceiptToFirestore(updatedLinkedReceipt).catch(() => {});
+      }
+    }
+
+    if (settings.enableSoundEffects) {
+      sound.playAlertSound();
+    }
+  };
+
+  // --- Empty Bottles & Crate Returns Handlers ---
+  const handleSaveCrateReturn = (newReturnData: Omit<CrateReturn, 'id' | 'createdAt'>) => {
+    const id = 'crt_' + Math.random().toString(36).substring(2, 9);
+    const newReturn: CrateReturn = {
+      ...newReturnData,
+      id,
+      createdAt: getSyncedNowIso(),
+    };
+    setCrateReturns((prev) => [newReturn, ...prev]);
+    saveCrateReturnToFirestore(newReturn);
+  };
+
+  const handleDeleteCrateReturn = (returnId: string) => {
+    markIdDeleted(returnId);
+    setCrateReturns((prev) => {
+      const updated = prev.filter((r) => r.id !== returnId);
+      try {
+        localStorage.setItem('win_inv_crate_returns', JSON.stringify(updated));
+      } catch {}
+      return updated;
+    });
+    deleteCrateReturnFromFirestore(returnId);
+    if (settings.enableSoundEffects) {
+      sound.playAlertSound();
+    }
+  };
+
   // --- Field Sales Rep Dispatch Handlers ---
   const handleCreateDispatch = (
     dispatchData: Omit<SalesRepDispatch, 'id' | 'createdAt' | 'updatedAt'>,
     deductStockImmediate: boolean
   ) => {
     const id = 'dsp_' + Math.random().toString(36).substring(2, 9);
-    const now = new Date().toISOString();
+    const now = getSyncedNowIso();
     const newDispatch: SalesRepDispatch = {
       ...dispatchData,
       id,
@@ -839,38 +1639,48 @@ export default function App() {
       });
 
       const newMovements: StockMovement[] = [];
-      setItems((prevItems) => {
-        return prevItems.map((item) => {
-          const qtyToDeduct = productMap.get(item.id);
-          if (qtyToDeduct && qtyToDeduct > 0) {
-            const prevQty = item.quantity;
-            const newQty = Math.max(0, prevQty - qtyToDeduct);
-            const mov: StockMovement = {
-              id: 'mov_' + Math.random().toString(36).substring(2, 9),
-              itemId: item.id,
-              itemSku: item.sku,
-              itemName: item.name,
-              type: 'out_sale',
-              quantityDelta: -(prevQty - newQty),
-              previousQuantity: prevQty,
-              newQuantity: newQty,
-              unitCost: item.unitCost,
-              timestamp: new Date().toISOString(),
-              operator: currentUser ? `${currentUser.name} (${currentUser.role})` : 'Sales Rep Dispatcher',
-              reason: `Field Stock Dispatch #${newDispatch.dispatchNumber} to Rep: ${newDispatch.repName}`,
-            };
-            newMovements.push(mov);
-            saveMovementToFirestore(mov).catch(() => {});
-            const updatedItem = { ...item, quantity: newQty };
-            saveItemToFirestore(updatedItem).catch(() => {});
-            return updatedItem;
-          }
-          return item;
-        });
+      const affectedAdjustments: Array<{ item: InventoryItem; delta: number }> = [];
+      const nextItems = itemsRef.current.map((item) => {
+        const qtyToDeduct = productMap.get(item.id);
+        if (qtyToDeduct && qtyToDeduct > 0) {
+          const prevQty = item.quantity;
+          const newQty = Math.max(0, prevQty - qtyToDeduct);
+          const actualDelta = -(prevQty - newQty);
+          const mov: StockMovement = {
+            id: 'mov_' + Math.random().toString(36).substring(2, 9),
+            itemId: item.id,
+            itemSku: item.sku,
+            itemName: item.name,
+            type: 'out_sale',
+            quantityDelta: actualDelta,
+            previousQuantity: prevQty,
+            newQuantity: newQty,
+            unitCost: item.unitCost,
+            timestamp: now,
+            operator: currentUser ? `${currentUser.name} (${currentUser.role})` : 'Sales Rep Dispatcher',
+            reason: `Field Stock Dispatch #${newDispatch.dispatchNumber} to Rep: ${newDispatch.repName}`,
+          };
+          newMovements.push(mov);
+          const updatedItem: InventoryItem = { ...item, quantity: newQty, updatedAt: now };
+          affectedAdjustments.push({ item: updatedItem, delta: actualDelta });
+          return updatedItem;
+        }
+        return item;
       });
+
+      itemsRef.current = nextItems;
+      setItems(nextItems);
 
       if (newMovements.length > 0) {
         setMovements((prev) => [...newMovements, ...prev]);
+        newMovements.forEach((mov) => {
+          saveMovementToFirestore(mov).catch(() => {});
+        });
+      }
+      if (affectedAdjustments.length > 0) {
+        adjustItemsStockDeltaBatchInFirestore(affectedAdjustments).catch((err) => {
+          console.warn('[Firestore] Dispatch stock deduction sync error:', err);
+        });
       }
     }
 
@@ -897,70 +1707,76 @@ export default function App() {
     },
     restoreUnsoldStock: boolean
   ) => {
-    let targetDispatch: SalesRepDispatch | undefined;
+    const existingDispatch = salesRepDispatches.find((d) => d.id === dispatchId);
+    if (!existingDispatch || existingDispatch.status === 'reconciled') {
+      return;
+    }
+
+    const now = getSyncedNowIso();
+    const targetDispatch: SalesRepDispatch = {
+      ...existingDispatch,
+      ...reconciliationData,
+      status: 'reconciled',
+      updatedAt: now,
+    };
 
     setSalesRepDispatches((prev) =>
-      prev.map((d) => {
-        if (d.id === dispatchId) {
-          targetDispatch = {
-            ...d,
-            ...reconciliationData,
-            status: 'reconciled',
-            updatedAt: new Date().toISOString(),
-          };
-          return targetDispatch;
-        }
-        return d;
-      })
+      prev.map((d) => (d.id === dispatchId ? targetDispatch : d))
     );
+    saveDispatchToFirestore(targetDispatch);
 
-    if (targetDispatch) {
-      saveDispatchToFirestore(targetDispatch);
+    // If unsold stock should be restored to inventory
+    if (restoreUnsoldStock && targetDispatch.items) {
+      const returnMap = new Map<string, number>();
+      targetDispatch.items.forEach((line) => {
+        if (line.quantityReturned && line.quantityReturned > 0) {
+          returnMap.set(line.itemId, (returnMap.get(line.itemId) || 0) + line.quantityReturned);
+        }
+      });
 
-      // If unsold stock should be restored to inventory
-      if (restoreUnsoldStock && targetDispatch.items) {
-        const returnMap = new Map<string, number>();
-        targetDispatch.items.forEach((line) => {
-          if (line.quantityReturned && line.quantityReturned > 0) {
-            returnMap.set(line.itemId, (returnMap.get(line.itemId) || 0) + line.quantityReturned);
+      if (returnMap.size > 0) {
+        const restoreMovements: StockMovement[] = [];
+        const restoredAdjustments: Array<{ item: InventoryItem; delta: number }> = [];
+        const nextItems = itemsRef.current.map((item) => {
+          const qtyToRestore = returnMap.get(item.id);
+          if (qtyToRestore && qtyToRestore > 0) {
+            const prevQty = item.quantity;
+            const newQty = prevQty + qtyToRestore;
+            const mov: StockMovement = {
+              id: 'mov_' + Math.random().toString(36).substring(2, 9),
+              itemId: item.id,
+              itemSku: item.sku,
+              itemName: item.name,
+              type: 'in_adjustment',
+              quantityDelta: qtyToRestore,
+              previousQuantity: prevQty,
+              newQuantity: newQty,
+              unitCost: item.unitCost,
+              timestamp: now,
+              operator: currentUser ? `${currentUser.name} (${currentUser.role})` : 'Sales Rep Auditor',
+              reason: `Unsold stock return from Rep: ${targetDispatch.repName} (Dispatch #${targetDispatch.dispatchNumber})`,
+            };
+            restoreMovements.push(mov);
+            const updatedItem: InventoryItem = { ...item, quantity: newQty, updatedAt: now };
+            restoredAdjustments.push({ item: updatedItem, delta: qtyToRestore });
+            return updatedItem;
           }
+          return item;
         });
 
-        if (returnMap.size > 0) {
-          const restoreMovements: StockMovement[] = [];
-          setItems((prevItems) => {
-            return prevItems.map((item) => {
-              const qtyToRestore = returnMap.get(item.id);
-              if (qtyToRestore && qtyToRestore > 0) {
-                const prevQty = item.quantity;
-                const newQty = prevQty + qtyToRestore;
-                const mov: StockMovement = {
-                  id: 'mov_' + Math.random().toString(36).substring(2, 9),
-                  itemId: item.id,
-                  itemSku: item.sku,
-                  itemName: item.name,
-                  type: 'in_adjustment',
-                  quantityDelta: qtyToRestore,
-                  previousQuantity: prevQty,
-                  newQuantity: newQty,
-                  unitCost: item.unitCost,
-                  timestamp: new Date().toISOString(),
-                  operator: currentUser ? `${currentUser.name} (${currentUser.role})` : 'Sales Rep Auditor',
-                  reason: `Unsold stock return from Rep: ${targetDispatch!.repName} (Dispatch #${targetDispatch!.dispatchNumber})`,
-                };
-                restoreMovements.push(mov);
-                saveMovementToFirestore(mov).catch(() => {});
-                const updatedItem = { ...item, quantity: newQty };
-                saveItemToFirestore(updatedItem).catch(() => {});
-                return updatedItem;
-              }
-              return item;
-            });
-          });
+        itemsRef.current = nextItems;
+        setItems(nextItems);
 
-          if (restoreMovements.length > 0) {
-            setMovements((prev) => [...restoreMovements, ...prev]);
-          }
+        if (restoreMovements.length > 0) {
+          setMovements((prev) => [...restoreMovements, ...prev]);
+          restoreMovements.forEach((mov) => {
+            saveMovementToFirestore(mov).catch(() => {});
+          });
+        }
+        if (restoredAdjustments.length > 0) {
+          adjustItemsStockDeltaBatchInFirestore(restoredAdjustments).catch((err) => {
+            console.warn('[Firestore] Dispatch restore stock sync error:', err);
+          });
         }
       }
     }
@@ -988,11 +1804,12 @@ export default function App() {
   // --- Team & RBAC User Handlers ---
   const handleAddUser = (userCandidate: Omit<AppUser, 'id' | 'createdAt'> | AppUser) => {
     const newUser: AppUser = {
-      id: 'id' in userCandidate && userCandidate.id ? userCandidate.id : 'usr_' + Math.random().toString(36).substring(2, 9),
-      createdAt: 'createdAt' in userCandidate && userCandidate.createdAt ? userCandidate.createdAt : new Date().toISOString(),
       ...userCandidate,
+      id: 'id' in userCandidate && userCandidate.id ? userCandidate.id : 'usr_' + Math.random().toString(36).substring(2, 9),
+      createdAt: 'createdAt' in userCandidate && userCandidate.createdAt ? userCandidate.createdAt : getSyncedNowIso(),
     };
     setUsers((prev) => [...prev, newUser]);
+    saveUserToFirestore(newUser).catch(() => {});
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
     }
@@ -1000,8 +1817,9 @@ export default function App() {
 
   const handleUpdateUser = (updatedUser: AppUser) => {
     setUsers((prev) => prev.map((u) => (u.id === updatedUser.id ? updatedUser : u)));
+    saveUserToFirestore(updatedUser).catch(() => {});
     if (currentUser?.id === updatedUser.id) {
-      setCurrentUser(updatedUser);
+      setCurrentUser(updatedUser.status === 'inactive' ? null : updatedUser);
     }
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
@@ -1009,15 +1827,12 @@ export default function App() {
   };
 
   const handleDeleteUser = (userId: string) => {
-    setUsers((prev) => {
-      const remaining = prev.filter((u) => u.id !== userId);
-      // If the deleted user is currently active, switch to next available admin or user
-      if (currentUser?.id === userId) {
-        const nextUser = remaining.find((u) => u.role === 'admin') || remaining[0] || null;
-        setCurrentUser(nextUser);
-      }
-      return remaining;
-    });
+    markIdDeleted(userId);
+    deleteUserFromFirestore(userId).catch(() => {});
+    setUsers((prev) => prev.filter((u) => u.id !== userId));
+    if (currentUser?.id === userId) {
+      setCurrentUser(null);
+    }
     if (settings.enableSoundEffects) {
       sound.playAlertSound();
     }
@@ -1052,46 +1867,74 @@ export default function App() {
   };
 
   const handleCreateNewReceipt = (newReceipt: ReceiptData) => {
-    setReceipts((prev) => [newReceipt, ...prev]);
+    const now = getSyncedNowIso();
+    const receiptToSave: ReceiptData = {
+      ...newReceipt,
+      updatedAt: newReceipt.updatedAt || now,
+    };
+    const nextReceipts = [receiptToSave, ...receiptsRef.current];
+    receiptsRef.current = nextReceipts;
+    setReceipts(nextReceipts);
+    saveReceiptToFirestore(receiptToSave).catch(() => {});
+    const workingItems = itemsRef.current.map((i) => ({ ...i }));
+    const deductedDeltasMap = new Map<string, { item: InventoryItem; delta: number }>();
+    const newMovements: StockMovement[] = [];
 
-    // Also deduct stock and record in ledger for each line item
+    // Deduct stock sequentially across all receipt lines and persist via atomic outbox deltas
     newReceipt.items.forEach((line) => {
-      const targetItem = items.find((i) => (line.itemId && i.id === line.itemId) || i.sku === line.sku);
-      if (targetItem) {
-        const delta = -line.quantity;
+      const targetIndex = workingItems.findIndex(
+        (i) => (line.itemId && i.id === line.itemId) || i.sku === line.sku
+      );
+      if (targetIndex >= 0) {
+        const targetItem = workingItems[targetIndex];
         const prevQty = targetItem.quantity;
-        const newQty = Math.max(0, prevQty + delta);
-
-        setItems((prev) =>
-          prev.map((i) =>
-            i.id === targetItem.id
-              ? {
-                  ...i,
-                  quantity: newQty,
-                  updatedAt: new Date().toISOString(),
-                }
-              : i
-          )
-        );
+        const actualDeducted = Math.min(prevQty, Math.max(0, line.quantity));
+        const newQty = Math.max(0, prevQty - line.quantity);
+        const updatedItem: InventoryItem = {
+          ...targetItem,
+          quantity: newQty,
+          updatedAt: now,
+        };
+        workingItems[targetIndex] = updatedItem;
+        const existingAdj = deductedDeltasMap.get(updatedItem.id);
+        deductedDeltasMap.set(updatedItem.id, {
+          item: updatedItem,
+          delta: (existingAdj?.delta || 0) - actualDeducted,
+        });
 
         const mov: StockMovement = {
           id: 'mov_' + Math.random().toString(36).substring(2, 9),
-          itemId: targetItem.id,
-          itemSku: targetItem.sku,
-          itemName: targetItem.name,
+          itemId: updatedItem.id,
+          itemSku: updatedItem.sku,
+          itemName: updatedItem.name,
           type: 'out_sale',
-          quantityDelta: delta,
+          quantityDelta: -actualDeducted,
           previousQuantity: prevQty,
           newQuantity: newQty,
-          unitCost: targetItem.unitCost,
-          timestamp: newReceipt.date,
+          unitCost: updatedItem.unitCost,
+          timestamp: newReceipt.date || now,
           referenceNumber: newReceipt.receiptNumber,
           operator: newReceipt.operator,
           reason: `POS Sale Receipt #${newReceipt.receiptNumber} (${newReceipt.paymentMethod})`,
         };
-        setMovements((prev) => [mov, ...prev]);
+        newMovements.push(mov);
       }
     });
+
+    if (deductedDeltasMap.size > 0) {
+      itemsRef.current = workingItems;
+      setItems(workingItems);
+      adjustItemsStockDeltaBatchInFirestore(Array.from(deductedDeltasMap.values())).catch((err) => {
+        console.warn('[Firestore] POS receipt stock deduction sync error:', err);
+      });
+    }
+
+    if (newMovements.length > 0) {
+      setMovements((prev) => [...newMovements, ...prev]);
+      newMovements.forEach((mov) => {
+        saveMovementToFirestore(mov).catch(() => {});
+      });
+    }
 
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
@@ -1158,40 +2001,49 @@ export default function App() {
     reason: string,
     printReceipt?: boolean
   ) => {
-    const prevQty = item.quantity;
+    const now = getSyncedNowIso();
+    const liveItem = itemsRef.current.find((i) => i.id === item.id) || item;
+    const prevQty = liveItem.quantity;
     const newQty = Math.max(0, prevQty + delta);
 
-    // Update item stock
-    setItems((prev) =>
-      prev.map((i) =>
-        i.id === item.id
-          ? {
-              ...i,
-              quantity: newQty,
-              lastRestocked: delta > 0 ? new Date().toISOString().split('T')[0] : i.lastRestocked,
-              updatedAt: new Date().toISOString(),
-            }
-          : i
-      )
-    );
+    const updatedItem: InventoryItem = {
+      ...liveItem,
+      quantity: newQty,
+      lastRestocked: delta > 0 ? getLocalTodayDateString() : liveItem.lastRestocked,
+      updatedAt: now,
+    };
+
+    const nextItems = itemsRef.current.map((i) => (i.id === updatedItem.id ? updatedItem : i));
+    itemsRef.current = nextItems;
+    setItems(nextItems);
 
     // Append to immutable Ledger
     const newMov: StockMovement = {
       id: 'mov_' + Math.random().toString(36).substring(2, 9),
-      itemId: item.id,
-      itemSku: item.sku,
-      itemName: item.name,
+      itemId: updatedItem.id,
+      itemSku: updatedItem.sku,
+      itemName: updatedItem.name,
       type: type,
-      quantityDelta: delta,
+      quantityDelta: delta < 0 ? -(prevQty - newQty) : delta,
       previousQuantity: prevQty,
       newQuantity: newQty,
-      unitCost: item.unitCost,
-      timestamp: new Date().toISOString(),
+      unitCost: updatedItem.unitCost,
+      timestamp: now,
       referenceNumber: referenceNumber || undefined,
       operator: operator,
       reason: reason || undefined,
     };
     setMovements((prev) => [newMov, ...prev]);
+
+    // Persist adjustment & ledger entry via atomic offline outbox
+    adjustItemStockDeltaInFirestore(
+      updatedItem,
+      newMov.quantityDelta,
+      delta > 0 ? updatedItem.lastRestocked : undefined
+    ).catch((err) => {
+      console.warn('[Firestore] Stock adjustment sync error:', err);
+    });
+    saveMovementToFirestore(newMov).catch(() => {});
 
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
@@ -1204,60 +2056,94 @@ export default function App() {
 
   // --- Purchase Orders Handlers ---
   const handleCreatePO = (po: PurchaseOrder) => {
-    setOrders((prev) => [po, ...prev]);
+    const now = getSyncedNowIso();
+    const poToSave: PurchaseOrder = { ...po, updatedAt: po.updatedAt || now };
+    const nextOrders = [poToSave, ...ordersRef.current];
+    ordersRef.current = nextOrders;
+    setOrders(nextOrders);
+    savePurchaseOrderToFirestore(poToSave).catch(() => {});
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
     }
   };
 
   const handleReceivePO = (poId: string) => {
-    const po = orders.find((o) => o.id === poId);
-    if (!po) return;
+    const po = ordersRef.current.find((o) => o.id === poId);
+    if (!po || po.status === 'received') return;
 
-    // Increment inventory for each item in PO
+    const now = getSyncedNowIso();
+    const todayDate = getLocalTodayDateString();
+
+    // Increment inventory immutably for each item in PO
     const newMovements: StockMovement[] = [];
-    const itemMap = new Map<string, InventoryItem>(items.map((i) => [i.id, i]));
+    const updatedAdjustmentsMap = new Map<string, { item: InventoryItem; delta: number; lastRestocked: string }>();
+    const itemMap = new Map<string, InventoryItem>(
+      itemsRef.current.map((i) => [i.id, { ...i }])
+    );
 
     po.items.forEach((poItem) => {
       const existing = itemMap.get(poItem.itemId);
       if (existing) {
         const prevQty = existing.quantity;
         const newQty = prevQty + poItem.quantity;
-        existing.quantity = newQty;
-        existing.lastRestocked = new Date().toISOString().split('T')[0];
-        existing.updatedAt = new Date().toISOString();
+        const updatedItem: InventoryItem = {
+          ...existing,
+          quantity: newQty,
+          lastRestocked: todayDate,
+          updatedAt: now,
+        };
+        itemMap.set(existing.id, updatedItem);
+        const existingAdj = updatedAdjustmentsMap.get(existing.id);
+        updatedAdjustmentsMap.set(existing.id, {
+          item: updatedItem,
+          delta: (existingAdj?.delta || 0) + poItem.quantity,
+          lastRestocked: todayDate,
+        });
 
         newMovements.push({
           id: 'mov_' + Math.random().toString(36).substring(2, 9),
-          itemId: existing.id,
-          itemSku: existing.sku,
-          itemName: existing.name,
+          itemId: updatedItem.id,
+          itemSku: updatedItem.sku,
+          itemName: updatedItem.name,
           type: 'in_purchase',
           quantityDelta: poItem.quantity,
           previousQuantity: prevQty,
           newQuantity: newQty,
           unitCost: poItem.unitCost,
-          timestamp: new Date().toISOString(),
+          timestamp: now,
           referenceNumber: po.poNumber,
-          operator: 'Receiving Team',
+          operator: currentUser ? `${currentUser.name} (${currentUser.role})` : 'Receiving Team',
           reason: `Shipment received from ${po.supplierName}`,
         });
       }
     });
 
-    setItems(Array.from(itemMap.values()));
+    const receivedPO: PurchaseOrder = {
+      ...po,
+      status: 'received',
+      receivedDate: todayDate,
+      updatedAt: now,
+    };
+
+    const nextItems = Array.from(itemMap.values());
+    itemsRef.current = nextItems;
+    setItems(nextItems);
     setMovements((prev) => [...newMovements, ...prev]);
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === poId
-          ? {
-              ...o,
-              status: 'received',
-              receivedDate: new Date().toISOString().split('T')[0],
-            }
-          : o
-      )
-    );
+
+    const nextOrders = ordersRef.current.map((o) => (o.id === poId ? receivedPO : o));
+    ordersRef.current = nextOrders;
+    setOrders(nextOrders);
+
+    // Persist PO status & restock changes to Cloud Firestore via offline outbox
+    savePurchaseOrderToFirestore(receivedPO).catch(() => {});
+    if (updatedAdjustmentsMap.size > 0) {
+      adjustItemsStockDeltaBatchInFirestore(Array.from(updatedAdjustmentsMap.values())).catch((err) => {
+        console.warn('[Firestore] PO receive stock sync error:', err);
+      });
+    }
+    newMovements.forEach((mov) => {
+      saveMovementToFirestore(mov).catch(() => {});
+    });
 
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
@@ -1265,20 +2151,28 @@ export default function App() {
   };
 
   const handleCancelPO = (poId: string) => {
-    setOrders((prev) =>
-      prev.map((o) => (o.id === poId ? { ...o, status: 'cancelled' } : o))
-    );
+    const existing = ordersRef.current.find((o) => o.id === poId);
+    if (!existing) return;
+    const cancelledPO: PurchaseOrder = {
+      ...existing,
+      status: 'cancelled',
+      updatedAt: getSyncedNowIso(),
+    };
+    const nextOrders = ordersRef.current.map((o) => (o.id === poId ? cancelledPO : o));
+    ordersRef.current = nextOrders;
+    setOrders(nextOrders);
+    savePurchaseOrderToFirestore(cancelledPO).catch(() => {});
   };
 
   const handleDeletePO = (poId: string) => {
     markIdDeleted(poId);
-    setOrders((prev) => {
-      const updated = prev.filter((o) => o.id !== poId);
-      try {
-        localStorage.setItem('win_inv_orders', JSON.stringify(updated));
-      } catch {}
-      return updated;
-    });
+    const updated = ordersRef.current.filter((o) => o.id !== poId);
+    ordersRef.current = updated;
+    setOrders(updated);
+    try {
+      localStorage.setItem('win_inv_orders', JSON.stringify(updated));
+    } catch {}
+    deletePurchaseOrderFromFirestore(poId).catch(() => {});
     if (settings.enableSoundEffects) {
       sound.playAlertSound();
     }
@@ -1286,28 +2180,49 @@ export default function App() {
 
   // --- Suppliers Handlers ---
   const handleAddSupplier = (sup: Supplier) => {
-    setSuppliers((prev) => [sup, ...prev]);
+    const supToSave: Supplier = { ...sup, updatedAt: sup.updatedAt || getSyncedNowIso() };
+    const nextSuppliers = [supToSave, ...suppliersRef.current];
+    suppliersRef.current = nextSuppliers;
+    setSuppliers(nextSuppliers);
+    saveSupplierToFirestore(supToSave).catch(() => {});
   };
 
   const handleEditSupplier = (sup: Supplier) => {
-    setSuppliers((prev) => prev.map((s) => (s.id === sup.id ? sup : s)));
+    const supToSave: Supplier = { ...sup, updatedAt: getSyncedNowIso() };
+    const nextSuppliers = suppliersRef.current.map((s) => (s.id === supToSave.id ? supToSave : s));
+    suppliersRef.current = nextSuppliers;
+    setSuppliers(nextSuppliers);
+    saveSupplierToFirestore(supToSave).catch(() => {});
   };
 
   const handleDeleteSupplier = (id: string) => {
-    setSuppliers((prev) => prev.filter((s) => s.id !== id));
+    markIdDeleted(id);
+    const nextSuppliers = suppliersRef.current.filter((s) => s.id !== id);
+    suppliersRef.current = nextSuppliers;
+    setSuppliers(nextSuppliers);
+    deleteSupplierFromFirestore(id).catch(() => {});
   };
 
   // --- Settings & Presets Handlers ---
   const handleLoadPreset = (preset: IndustryPreset) => {
-    setItems(preset.sampleItems);
+    const now = getSyncedNowIso();
+    const stamped = preset.sampleItems.map((it) => ({ ...it, updatedAt: now }));
+    itemsRef.current = stamped;
+    setItems(stamped);
     setMovements([]);
+    saveItemsBatchToFirestore(stamped).catch(() => {});
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
     }
   };
 
   const handleImportCSVItems = (imported: InventoryItem[]) => {
-    setItems((prev) => [...imported, ...prev]);
+    const now = getSyncedNowIso();
+    const stamped = imported.map((it) => ({ ...it, updatedAt: it.updatedAt || now }));
+    const nextItems = [...stamped, ...itemsRef.current];
+    itemsRef.current = nextItems;
+    setItems(nextItems);
+    saveItemsBatchToFirestore(stamped).catch(() => {});
   };
 
   const handleExportJSONBackup = () => {
@@ -1320,9 +2235,11 @@ export default function App() {
       expenses,
       bankDeposits,
       salesRepDispatches,
+      creditPayments,
+      crateReturns,
       users,
       settings,
-      backupDate: new Date().toISOString(),
+      backupDate: getSyncedNowIso(),
       version: '1.4',
     };
     const blob = new Blob([JSON.stringify(backupData, null, 2)], {
@@ -1331,7 +2248,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `inventory-backup-${new Date().toISOString().split('T')[0]}.json`;
+    a.download = `inventory-backup-${getLocalTodayDateString()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1345,29 +2262,103 @@ export default function App() {
     expenses?: DailyExpense[];
     bankDeposits?: BankDeposit[];
     salesRepDispatches?: SalesRepDispatch[];
+    creditPayments?: CreditCustomerPayment[];
+    crateReturns?: CrateReturn[];
     users?: AppUser[];
     settings?: AppSettings;
   }) => {
-    if (data.items) setItems(data.items);
-    if (data.movements) setMovements(data.movements);
-    if (data.suppliers) setSuppliers(data.suppliers);
-    if (data.orders) setOrders(data.orders);
-    if (data.receipts) setReceipts(data.receipts);
-    if (data.expenses) setExpenses(data.expenses);
-    if (data.bankDeposits) setBankDeposits(data.bankDeposits);
-    if (data.salesRepDispatches) setSalesRepDispatches(data.salesRepDispatches);
-    if (data.users) setUsers(data.users);
-    if (data.settings) setSettings(data.settings);
+    if (data.items) {
+      const now = getSyncedNowIso();
+      const stamped = data.items.map((it) => ({ ...it, updatedAt: now }));
+      itemsRef.current = stamped;
+      setItems(stamped);
+      saveItemsBatchToFirestore(stamped).catch(() => {});
+    }
+    if (data.movements) {
+      setMovements(data.movements);
+      uploadAllMovementsToFirestore(data.movements).catch(() => {});
+    }
+    if (data.suppliers) {
+      const now = getSyncedNowIso();
+      const stampedSuppliers = data.suppliers.map((s) => ({ ...s, updatedAt: s.updatedAt || now }));
+      suppliersRef.current = stampedSuppliers;
+      setSuppliers(stampedSuppliers);
+      uploadAllSuppliersToFirestore(stampedSuppliers).catch(() => {});
+    }
+    if (data.orders) {
+      const now = getSyncedNowIso();
+      const stampedOrders = data.orders.map((o) => ({ ...o, updatedAt: o.updatedAt || now }));
+      ordersRef.current = stampedOrders;
+      setOrders(stampedOrders);
+      uploadAllPurchaseOrdersToFirestore(stampedOrders).catch(() => {});
+    }
+    if (data.receipts) {
+      const now = getSyncedNowIso();
+      const stampedReceipts = data.receipts.map((r) => ({ ...r, updatedAt: r.updatedAt || now }));
+      receiptsRef.current = stampedReceipts;
+      setReceipts(stampedReceipts);
+      uploadAllReceiptsToFirestore(stampedReceipts).catch(() => {});
+    }
+    if (data.expenses) {
+      setExpenses(data.expenses);
+      data.expenses.forEach((exp) => {
+        saveExpenseToFirestore(exp).catch(() => {});
+      });
+    }
+    if (data.bankDeposits) {
+      setBankDeposits(data.bankDeposits);
+      data.bankDeposits.forEach((dep) => {
+        saveDepositToFirestore(dep).catch(() => {});
+      });
+    }
+    if (data.salesRepDispatches) {
+      setSalesRepDispatches(data.salesRepDispatches);
+      data.salesRepDispatches.forEach((dsp) => {
+        saveDispatchToFirestore(dsp).catch(() => {});
+      });
+    }
+    if (data.creditPayments) {
+      setCreditPayments(data.creditPayments);
+      data.creditPayments.forEach((pay) => {
+        saveCreditPaymentToFirestore(pay).catch(() => {});
+      });
+    }
+    if (data.crateReturns) {
+      setCrateReturns(data.crateReturns);
+      data.crateReturns.forEach((crt) => {
+        saveCrateReturnToFirestore(crt).catch(() => {});
+      });
+    }
+    if (data.users) {
+      const cleanedUsers = data.users.filter((u) => !MOCK_USER_IDS.includes(u.id));
+      const finalUsers = cleanedUsers.length > 0 ? cleanedUsers : defaultUsers;
+      usersRef.current = finalUsers;
+      setUsers(finalUsers);
+      uploadAllUsersToFirestore(finalUsers).catch(() => {});
+    }
+    if (data.settings) {
+      const stampedSettings: AppSettings = { ...data.settings, updatedAt: getSyncedNowIso() };
+      settingsRef.current = stampedSettings;
+      setSettings(stampedSettings);
+      saveStoreSettingsToFirestore(stampedSettings).catch(() => {});
+    }
   };
 
   const handleResetAllData = () => {
+    itemsRef.current = [];
     setItems([]);
     setMovements([]);
+    setSuppliers([]);
     setOrders([]);
     setReceipts([]);
     setExpenses([]);
     setBankDeposits([]);
     setSalesRepDispatches([]);
+    setCreditPayments([]);
+    setCrateReturns([]);
+    setUsers(defaultUsers);
+    setSettings(initialSettings);
+    setCurrentUser(defaultUsers[0] || null);
     localStorage.clear();
   };
 
@@ -1424,13 +2415,51 @@ export default function App() {
 
   const handleRestoreCloudSnapshot = (snapshot: CloudBackupSnapshot) => {
     if (snapshot.payloadData) {
-      if (snapshot.payloadData.items) setItems(snapshot.payloadData.items);
-      if (snapshot.payloadData.movements) setMovements(snapshot.payloadData.movements);
-      if (snapshot.payloadData.suppliers) setSuppliers(snapshot.payloadData.suppliers);
-      if (snapshot.payloadData.purchaseOrders) setOrders(snapshot.payloadData.purchaseOrders);
-      if (snapshot.payloadData.receipts) setReceipts(snapshot.payloadData.receipts);
-      if (snapshot.payloadData.users) setUsers(snapshot.payloadData.users);
-      if (snapshot.payloadData.settings) setSettings(snapshot.payloadData.settings);
+      if (snapshot.payloadData.items) {
+        const now = getSyncedNowIso();
+        const stamped = snapshot.payloadData.items.map((it) => ({ ...it, updatedAt: now }));
+        itemsRef.current = stamped;
+        setItems(stamped);
+        saveItemsBatchToFirestore(stamped).catch(() => {});
+      }
+      if (snapshot.payloadData.movements) {
+        setMovements(snapshot.payloadData.movements);
+        uploadAllMovementsToFirestore(snapshot.payloadData.movements).catch(() => {});
+      }
+      if (snapshot.payloadData.suppliers) {
+        const now = getSyncedNowIso();
+        const stampedSuppliers = snapshot.payloadData.suppliers.map((s) => ({ ...s, updatedAt: s.updatedAt || now }));
+        suppliersRef.current = stampedSuppliers;
+        setSuppliers(stampedSuppliers);
+        uploadAllSuppliersToFirestore(stampedSuppliers).catch(() => {});
+      }
+      if (snapshot.payloadData.purchaseOrders) {
+        const now = getSyncedNowIso();
+        const stampedOrders = snapshot.payloadData.purchaseOrders.map((o) => ({ ...o, updatedAt: o.updatedAt || now }));
+        ordersRef.current = stampedOrders;
+        setOrders(stampedOrders);
+        uploadAllPurchaseOrdersToFirestore(stampedOrders).catch(() => {});
+      }
+      if (snapshot.payloadData.receipts) {
+        const now = getSyncedNowIso();
+        const stampedReceipts = snapshot.payloadData.receipts.map((r) => ({ ...r, updatedAt: r.updatedAt || now }));
+        receiptsRef.current = stampedReceipts;
+        setReceipts(stampedReceipts);
+        uploadAllReceiptsToFirestore(stampedReceipts).catch(() => {});
+      }
+      if (snapshot.payloadData.users) {
+        const cleanedUsers = snapshot.payloadData.users.filter((u) => !MOCK_USER_IDS.includes(u.id));
+        const finalUsers = cleanedUsers.length > 0 ? cleanedUsers : defaultUsers;
+        usersRef.current = finalUsers;
+        setUsers(finalUsers);
+        uploadAllUsersToFirestore(finalUsers).catch(() => {});
+      }
+      if (snapshot.payloadData.settings) {
+        const stampedSettings: AppSettings = { ...snapshot.payloadData.settings, updatedAt: getSyncedNowIso() };
+        settingsRef.current = stampedSettings;
+        setSettings(stampedSettings);
+        saveStoreSettingsToFirestore(stampedSettings).catch(() => {});
+      }
     }
     if (settings.enableSoundEffects) {
       sound.playSuccessChime();
@@ -1438,7 +2467,16 @@ export default function App() {
   };
 
   const handleDeleteCloudSnapshot = (id: string) => {
-    setCloudSnapshots((prev) => prev.filter((s) => s.id !== id));
+    setCloudSnapshots((prev) => {
+      const updated = prev.filter((s) => s.id !== id);
+      try {
+        localStorage.setItem('win_inv_cloud_backups', JSON.stringify(updated));
+      } catch {}
+      return updated;
+    });
+    if (settings.enableSoundEffects) {
+      sound.playSuccessChime();
+    }
   };
 
   // --- Global Keyboard Shortcuts ---
@@ -1450,8 +2488,10 @@ export default function App() {
         (e.key === 'n' || e.key === 'N')
       ) {
         e.preventDefault();
-        setItemToEdit(null);
-        setIsItemModalOpen(true);
+        if (isAdmin) {
+          setItemToEdit(null);
+          setIsItemModalOpen(true);
+        }
       } else if (
         (e.ctrlKey || e.metaKey) &&
         (e.key === 'k' || e.key === 'K' || e.key === 'f' || e.key === 'F')
@@ -1490,6 +2530,23 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleKeyDown]);
 
+  // While hydrating remote staff directory on a brand-new device, show brief cloud sync loader
+  if (isHydratingUsers && !currentUser) {
+    return (
+      <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-950 text-slate-100 p-6 select-none">
+        <div className="w-12 h-12 rounded-2xl bg-blue-600/20 border border-blue-500/40 flex items-center justify-center mb-4">
+          <div className="w-6 h-6 border-2 border-blue-400 border-t-transparent rounded-full animate-spin" />
+        </div>
+        <h2 className="text-sm font-semibold text-white tracking-tight">
+          Connecting to Cloud Store...
+        </h2>
+        <p className="text-xs text-slate-400 mt-1">
+          Syncing staff accounts and store configuration
+        </p>
+      </div>
+    );
+  }
+
   // If station is locked / signed out, render Auth Lock Screen
   if (!currentUser) {
     return (
@@ -1518,6 +2575,11 @@ export default function App() {
             window.history.pushState({}, '', url.toString());
           }
         }}
+        lastSyncTime={lastSyncTime}
+        isSyncingCloud={isSyncingCloud}
+        pendingOutboxCount={pendingOutboxCount}
+        isOnline={isOnline}
+        onSyncNow={() => handleSyncNow(false)}
       />
     );
   }
@@ -1536,9 +2598,12 @@ export default function App() {
         onSearchChange={setSearchQuery}
         onOpenScanner={() => setIsScannerOpen(true)}
         onOpenPOSRegister={() => setIsPOSModalOpen(true)}
-        onRefreshData={() => {
-          if (settings.enableSoundEffects) sound.playScanBeep();
-        }}
+        onRefreshData={() => handleSyncNow(false)}
+        isSyncingCloud={isSyncingCloud}
+        pendingOutboxCount={pendingOutboxCount}
+        isOnline={isOnline}
+        lastSyncTime={lastSyncTime}
+        syncToast={syncToast}
         onToggleMobileMenu={() => setIsMobileSidebarOpen((prev) => !prev)}
         isMobileMenuOpen={isMobileSidebarOpen}
       />
@@ -1572,6 +2637,7 @@ export default function App() {
           onOpenSettings={() => setIsDevPasswordOpen(true)}
           onOpenPOSRegister={() => setIsPOSModalOpen(true)}
           onOpenChangePassword={() => handleOpenChangePassword()}
+          onOpenCrateReturn={() => setIsCrateReturnModalOpen(true)}
         />
 
         {/* View Router */}
@@ -1584,10 +2650,13 @@ export default function App() {
               expenses={expenses}
               bankDeposits={bankDeposits}
               salesRepDispatches={salesRepDispatches}
+              creditPayments={creditPayments}
+              crateReturns={crateReturns}
               settings={settings}
               isAdmin={isAdmin}
               onNavigateTab={(tab) => setCurrentTab(tab)}
               onOpenAddItem={() => {
+                if (!isAdmin) return;
                 setItemToEdit(null);
                 setIsItemModalOpen(true);
               }}
@@ -1596,6 +2665,7 @@ export default function App() {
               onExportCSV={() => exportInventoryToCSV(items)}
               onOpenCloudBackup={() => setIsDevPasswordOpen(true)}
               onOpenPOSRegister={() => setIsPOSModalOpen(true)}
+              onOpenCrateReturn={() => setIsCrateReturnModalOpen(true)}
             />
           )}
 
@@ -1625,6 +2695,7 @@ export default function App() {
               onCreatePOWithItem={(item) => {
                 setCurrentTab('purchase_orders');
               }}
+              onOpenCrateReturn={() => setIsCrateReturnModalOpen(true)}
             />
           )}
 
@@ -1659,6 +2730,7 @@ export default function App() {
               receipts={receipts}
               expenses={expenses}
               bankDeposits={bankDeposits}
+              creditPayments={creditPayments}
               settings={settings}
               currentUser={currentUser}
               isAdmin={isAdmin}
@@ -1666,6 +2738,8 @@ export default function App() {
               onDeleteExpense={handleDeleteExpense}
               onAddDeposit={handleAddDeposit}
               onDeleteDeposit={handleDeleteDeposit}
+              onAddCreditPayment={handleAddCreditPayment}
+              onDeleteCreditPayment={handleDeleteCreditPayment}
               onOpenReceipt={(rec) => {
                 setSelectedReceiptForPrint(rec);
                 setIsReceiptModalOpen(true);
@@ -1785,7 +2859,16 @@ export default function App() {
         onClose={() => setIsSettingsOpen(false)}
         currentUser={currentUser}
         settings={settings}
-        onUpdateSettings={(s) => setSettings((prev) => ({ ...prev, ...s }))}
+        onUpdateSettings={(s) => {
+          const nextSettings: AppSettings = {
+            ...settingsRef.current,
+            ...s,
+            updatedAt: getSyncedNowIso(),
+          };
+          settingsRef.current = nextSettings;
+          setSettings(nextSettings);
+          saveStoreSettingsToFirestore(nextSettings).catch(() => {});
+        }}
         onLoadPreset={handleLoadPreset}
         onImportCSVItems={handleImportCSVItems}
         onExportJSONBackup={handleExportJSONBackup}
@@ -1804,7 +2887,15 @@ export default function App() {
         onRestoreCloudSnapshot={handleRestoreCloudSnapshot}
         onDeleteCloudSnapshot={handleDeleteCloudSnapshot}
         onOpenChangePassword={(target) => handleOpenChangePassword(target)}
-        onItemsUpdated={(newItems) => setItems(newItems)}
+        onItemsUpdated={(newItems) => {
+          itemsRef.current = newItems;
+          setItems(newItems);
+        }}
+        lastSyncTime={lastSyncTime}
+        isSyncingCloud={isSyncingCloud}
+        pendingOutboxCount={pendingOutboxCount}
+        isOnline={isOnline}
+        onSyncNow={() => handleSyncNow(false)}
       />
 
       {/* 5. Admin & Staff Password / Security PIN Modal */}
@@ -1823,9 +2914,16 @@ export default function App() {
         receiptData={selectedReceiptForPrint}
         settings={settings}
         onSaveReceipt={(updatedRec) => {
-          setReceipts((prev) =>
-            prev.map((r) => (r.id === updatedRec.id ? updatedRec : r))
+          const stamped: ReceiptData = {
+            ...updatedRec,
+            updatedAt: getSyncedNowIso(),
+          };
+          const nextReceipts = receiptsRef.current.map((r) =>
+            r.id === stamped.id ? stamped : r
           );
+          receiptsRef.current = nextReceipts;
+          setReceipts(nextReceipts);
+          saveReceiptToFirestore(stamped).catch(() => {});
         }}
       />
 
@@ -1841,6 +2939,29 @@ export default function App() {
           setSelectedReceiptForPrint(newReceipt);
           setIsReceiptModalOpen(true);
         }}
+      />
+
+      {/* 8. Crate & Empty Bottle Returns Modal */}
+      <CrateReturnModal
+        isOpen={isCrateReturnModalOpen}
+        onClose={() => setIsCrateReturnModalOpen(false)}
+        crateReturns={crateReturns}
+        onSaveCrateReturn={handleSaveCrateReturn}
+        onDeleteCrateReturn={handleDeleteCrateReturn}
+        onUpdateCratePrices={(crateUnitPrices) => {
+          const nextSettings: AppSettings = {
+            ...settingsRef.current,
+            crateUnitPrices,
+            updatedAt: getSyncedNowIso(),
+          };
+          settingsRef.current = nextSettings;
+          setSettings(nextSettings);
+          saveStoreSettingsToFirestore(nextSettings).catch(() => {});
+        }}
+        currentUser={currentUser}
+        isAdmin={isAdmin}
+        items={items}
+        settings={settings}
       />
     </div>
   );

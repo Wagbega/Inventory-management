@@ -1,6 +1,10 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  runTransaction,
   collection,
   doc,
   setDoc,
@@ -10,18 +14,54 @@ import {
   onSnapshot,
   getDocFromServer,
   writeBatch,
+  query,
+  orderBy,
+  limit,
+  serverTimestamp,
+  Timestamp,
   Firestore,
 } from 'firebase/firestore';
-import { InventoryItem, StockMovement, DailyExpense, BankDeposit, SalesRepDispatch, AppUser, SupervisorPresence, ActivityEvent, ActiveDeviceSession } from '../types';
+import {
+  InventoryItem,
+  StockMovement,
+  DailyExpense,
+  BankDeposit,
+  SalesRepDispatch,
+  AppUser,
+  SupervisorPresence,
+  ActivityEvent,
+  ActiveDeviceSession,
+  CreditCustomerPayment,
+  CrateReturn,
+  ReceiptData,
+  PurchaseOrder,
+  Supplier,
+  AppSettings,
+} from '../types';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 // Initialize or reuse Firebase App
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Initialize Firestore with specific database ID if configured
-export const db: Firestore = firebaseConfig.firestoreDatabaseId
-  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-  : getFirestore(app);
+// Initialize Firestore with persistent IndexedDB local cache + multi-tab manager
+function initFirestoreWithCache(): Firestore {
+  const settings = {
+    localCache: persistentLocalCache({
+      tabManager: persistentMultipleTabManager(),
+    }),
+  };
+  try {
+    return firebaseConfig.firestoreDatabaseId
+      ? initializeFirestore(app, settings, firebaseConfig.firestoreDatabaseId)
+      : initializeFirestore(app, settings);
+  } catch {
+    return firebaseConfig.firestoreDatabaseId
+      ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+      : getFirestore(app);
+  }
+}
+
+export const db: Firestore = initFirestoreWithCache();
 
 export function getFirebaseConfig() {
   return firebaseConfig;
@@ -44,36 +84,590 @@ export async function testFirestoreConnection(): Promise<{ success: boolean; mes
 }
 
 /**
- * Helper to remove undefined keys from an object before writing to Firestore
+ * Helper to recursively remove undefined keys from objects and array elements before writing to Firestore
  */
-function sanitizeForFirestore<T extends Record<string, any>>(obj: T): Record<string, any> {
+function sanitizeValue(val: any): any {
+  if (val === undefined) return undefined;
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeValue(item)).filter((item) => item !== undefined);
+  }
   const clean: Record<string, any> = {};
-  for (const [key, val] of Object.entries(obj)) {
-    if (val !== undefined) {
-      clean[key] = val;
+  for (const [k, v] of Object.entries(val)) {
+    if (v !== undefined) {
+      clean[k] = sanitizeValue(v);
     }
   }
   return clean;
 }
 
-/**
- * Save or update a single inventory item to cloud Firestore
- */
-export async function saveItemToFirestore(item: InventoryItem): Promise<void> {
-  const itemRef = doc(db, 'items', item.id);
-  const payload = sanitizeForFirestore({
-    ...item,
-    updatedAt: new Date().toISOString(),
-  });
-  await setDoc(itemRef, payload, { merge: true });
+function sanitizeForFirestore<T extends Record<string, any>>(obj: T): Record<string, any> {
+  return sanitizeValue(obj) as Record<string, any>;
+}
+
+// --- Firestore Server Clock Synchronization (Zero Extra Reads/Writes) ---
+
+const SERVER_CLOCK_OFFSET_KEY = 'win_inv_server_clock_offset_ms';
+const SERVER_CLOCK_JITTER_THRESHOLD_MS = 5000;
+const SERVER_CLOCK_MAX_RTT_MS = 120000;
+
+let serverClockOffsetMs: number = (() => {
+  try {
+    const raw = localStorage.getItem(SERVER_CLOCK_OFFSET_KEY);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+})();
+
+export function getServerClockOffsetMs(): number {
+  return serverClockOffsetMs;
 }
 
 /**
- * Delete an inventory item from cloud Firestore
+ * Returns the current Unix epoch in milliseconds adjusted for any detected offset
+ * between the local device clock and Firestore's authoritative server clock.
+ */
+export function getSyncedNowMs(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
+/**
+ * Returns a standardized UTC ISO instant aligned with Firestore server time.
+ */
+export function getSyncedNowIso(): string {
+  return new Date(getSyncedNowMs()).toISOString();
+}
+
+function updateServerClockOffset(offsetMs: number): void {
+  const normalized = Math.abs(offsetMs) < SERVER_CLOCK_JITTER_THRESHOLD_MS ? 0 : Math.round(offsetMs);
+  if (normalized === serverClockOffsetMs) return;
+  serverClockOffsetMs = normalized;
+  try {
+    localStorage.setItem(SERVER_CLOCK_OFFSET_KEY, String(normalized));
+  } catch {}
+}
+
+function withServerWriteMeta<T extends Record<string, any>>(payload: T): Record<string, any> {
+  return {
+    ...sanitizeForFirestore(payload),
+    _serverUpdatedAt: serverTimestamp(),
+    _clientWrittenMs: Date.now(),
+    _clientWrittenDeviceId: getOrCreateLocalDeviceId(),
+  };
+}
+
+function stripServerWriteMeta<T extends Record<string, any>>(
+  raw: Record<string, any>,
+  isConfirmedServerEcho = false
+): T {
+  if (!raw || typeof raw !== 'object') return raw as T;
+  const {
+    _serverUpdatedAt,
+    _clientWrittenMs,
+    _clientWrittenDeviceId,
+    ...cleanData
+  } = raw;
+
+  if (
+    isConfirmedServerEcho &&
+    _clientWrittenDeviceId === getOrCreateLocalDeviceId() &&
+    typeof _clientWrittenMs === 'number' &&
+    _serverUpdatedAt &&
+    typeof (_serverUpdatedAt as Timestamp).toMillis === 'function'
+  ) {
+    const nowRawMs = Date.now();
+    const rttMs = nowRawMs - _clientWrittenMs;
+    if (rttMs >= 0 && rttMs <= SERVER_CLOCK_MAX_RTT_MS) {
+      const serverMs = (_serverUpdatedAt as Timestamp).toMillis();
+      const estimatedLocalAtWriteMs = _clientWrittenMs + rttMs / 2;
+      updateServerClockOffset(serverMs - estimatedLocalAtWriteMs);
+    }
+  }
+
+  return cleanData as T;
+}
+
+function extractCleanDocData<T extends { id?: string }>(
+  docSnap: { id: string; data: () => any },
+  isConfirmedServerEcho = false
+): T {
+  const raw = (docSnap.data() || {}) as Record<string, any>;
+  const clean = stripServerWriteMeta<T>(raw, isConfirmedServerEcho);
+  return {
+    ...clean,
+    id: docSnap.id || clean.id,
+  } as T;
+}
+
+// --- Persistent Offline Outbox Engine (Survives app restarts & power loss) ---
+
+export const OFFLINE_OUTBOX_STORAGE_KEY = 'win_inv_offline_outbox';
+export const LAST_SYNC_CHECK_STORAGE_KEY = 'win_inv_last_sync_timestamp';
+
+export interface OfflineOutboxOperation {
+  id: string;
+  opType: 'upsert' | 'delete' | 'stock_delta';
+  collection: string;
+  docId: string;
+  label?: string;
+  payload?: Record<string, any>;
+  delta?: number;
+  opId?: string;
+  updatedAt: string;
+  lastRestocked?: string;
+  createdAt: string;
+}
+
+type OutboxListener = (operations: OfflineOutboxOperation[]) => void;
+const outboxListeners = new Set<OutboxListener>();
+let outboxFlushPromise: Promise<{
+  flushed: number;
+  remaining: number;
+  offline: boolean;
+}> | null = null;
+
+export function getOfflineOutbox(): OfflineOutboxOperation[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_OUTBOX_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getPendingOutboxCount(): number {
+  return getOfflineOutbox().length;
+}
+
+export function getPendingOutboxDocIds(collectionName: string): Set<string> {
+  const ids = new Set<string>();
+  for (const op of getOfflineOutbox()) {
+    if (op.collection === collectionName) {
+      ids.add(op.docId);
+    }
+  }
+  return ids;
+}
+
+function writeOfflineOutbox(ops: OfflineOutboxOperation[]): void {
+  try {
+    if (ops.length === 0) {
+      localStorage.removeItem(OFFLINE_OUTBOX_STORAGE_KEY);
+    } else {
+      localStorage.setItem(OFFLINE_OUTBOX_STORAGE_KEY, JSON.stringify(ops));
+    }
+  } catch (err) {
+    console.warn('[OfflineOutbox] Failed to persist outbox:', err);
+  }
+  outboxListeners.forEach((cb) => {
+    try {
+      cb(ops);
+    } catch {}
+  });
+}
+
+export function subscribeToOfflineOutbox(listener: OutboxListener): () => void {
+  outboxListeners.add(listener);
+  listener(getOfflineOutbox());
+  return () => {
+    outboxListeners.delete(listener);
+  };
+}
+
+function enqueueOfflineOperation(
+  op: Omit<OfflineOutboxOperation, 'id' | 'createdAt'>
+): OfflineOutboxOperation {
+  const queue = getOfflineOutbox();
+  const now = getSyncedNowIso();
+
+  if (op.opType === 'stock_delta') {
+    const existingUpsertIdx = queue.findIndex(
+      (q) => q.opType === 'upsert' && q.collection === op.collection && q.docId === op.docId
+    );
+    if (existingUpsertIdx >= 0 && queue[existingUpsertIdx].payload) {
+      const existingOp = queue[existingUpsertIdx];
+      const nextQty = Math.max(0, (Number(existingOp.payload!.quantity) || 0) + (op.delta || 0));
+      queue[existingUpsertIdx] = {
+        ...existingOp,
+        payload: {
+          ...existingOp.payload,
+          quantity: nextQty,
+          updatedAt: op.updatedAt,
+          ...(op.lastRestocked ? { lastRestocked: op.lastRestocked } : {}),
+        },
+        updatedAt: op.updatedAt,
+      };
+      writeOfflineOutbox(queue);
+      return queue[existingUpsertIdx];
+    }
+
+    const deltaOp: OfflineOutboxOperation = {
+      ...op,
+      id: `outbox_delta_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      opId: op.opId || `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+    };
+    queue.push(deltaOp);
+    writeOfflineOutbox(queue);
+    return deltaOp;
+  }
+
+  // For full document upserts or deletes, coalesce older pending operations on the same document
+  const filtered = queue.filter((q) => {
+    if (q.collection !== op.collection || q.docId !== op.docId) return true;
+    if (op.opType === 'delete') return false;
+    // An explicit full item edit supersedes earlier deltas/upserts for that doc
+    return false;
+  });
+
+  const newOp: OfflineOutboxOperation = {
+    ...op,
+    id: `outbox_${op.opType}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: now,
+  };
+  filtered.push(newOp);
+  writeOfflineOutbox(filtered);
+  return newOp;
+}
+
+function removeOutboxOperationById(id: string): void {
+  const queue = getOfflineOutbox();
+  const next = queue.filter((q) => q.id !== id);
+  if (next.length !== queue.length) {
+    writeOfflineOutbox(next);
+  }
+}
+
+async function isFirestoreServerReachable(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    await Promise.race([
+      getDocFromServer(doc(db, 'test', 'connection')),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('offline-timeout')), 4000)),
+    ]);
+    return true;
+  } catch (err: any) {
+    if (
+      err?.code === 'unavailable' ||
+      err?.message?.includes('the client is offline') ||
+      err?.message === 'offline-timeout'
+    ) {
+      return false;
+    }
+    // Permission / doc-not-found means server responded cleanly
+    return true;
+  }
+}
+
+function isNetworkUnavailableError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    err?.code === 'unavailable' ||
+    err?.code === 'deadline-exceeded' ||
+    msg.includes('offline') ||
+    msg.includes('network') ||
+    msg.includes('timeout')
+  );
+}
+
+/**
+ * Flushes all persisted offline outbox operations to Firestore in order.
+ * Safe to invoke repeatedly; concurrent calls share the active flush promise.
+ */
+export async function flushOfflineOutbox(): Promise<{
+  flushed: number;
+  remaining: number;
+  offline: boolean;
+}> {
+  if (outboxFlushPromise) {
+    return outboxFlushPromise;
+  }
+
+  outboxFlushPromise = (async () => {
+    const initialQueue = getOfflineOutbox();
+    if (initialQueue.length === 0) {
+      return { flushed: 0, remaining: 0, offline: false };
+    }
+
+    const reachable = await isFirestoreServerReachable();
+    if (!reachable) {
+      return { flushed: 0, remaining: initialQueue.length, offline: true };
+    }
+
+    let flushed = 0;
+    // Snapshot IDs to process; re-read before each item in case queue mutated concurrently
+    const snapshotIds = initialQueue.map((op) => op.id);
+
+    for (const opId of snapshotIds) {
+      const currentOp = getOfflineOutbox().find((q) => q.id === opId);
+      if (!currentOp) continue;
+
+      try {
+        await Promise.race([
+          (async () => {
+            const docRef = doc(db, currentOp.collection, currentOp.docId);
+            if (currentOp.opType === 'upsert' && currentOp.payload) {
+              await setDoc(docRef, withServerWriteMeta(currentOp.payload), { merge: true });
+            } else if (currentOp.opType === 'delete') {
+              await deleteDoc(docRef);
+            } else if (currentOp.opType === 'stock_delta') {
+              const delta = Number(currentOp.delta) || 0;
+              const token = currentOp.opId || currentOp.id;
+              await runTransaction(db, async (tx) => {
+                const snap = await tx.get(docRef);
+                if (snap.exists()) {
+                  const data = snap.data() as Record<string, any>;
+                  const recentOps: string[] = Array.isArray(data.recentDeltaOps)
+                    ? data.recentDeltaOps
+                    : [];
+                  if (recentOps.includes(token)) {
+                    return; // Already applied on server
+                  }
+                  const currentQty = Number(data.quantity) || 0;
+                  const nextQty = Math.max(0, currentQty + delta);
+                  const remoteUpdatedMs = Date.parse(String(data.updatedAt || '')) || 0;
+                  const opUpdatedMs = Date.parse(String(currentOp.updatedAt || '')) || 0;
+                  const commitIso = new Date(
+                    Math.max(getSyncedNowMs(), remoteUpdatedMs + 1, opUpdatedMs + 1)
+                  ).toISOString();
+                  const updateFields: Record<string, any> = {
+                    quantity: nextQty,
+                    updatedAt: commitIso,
+                    recentDeltaOps: [...recentOps.slice(-24), token],
+                    _serverUpdatedAt: serverTimestamp(),
+                    _clientWrittenMs: Date.now(),
+                    _clientWrittenDeviceId: getOrCreateLocalDeviceId(),
+                  };
+                  if (currentOp.lastRestocked) {
+                    updateFields.lastRestocked = currentOp.lastRestocked;
+                  }
+                  tx.update(docRef, updateFields);
+                } else if (currentOp.payload) {
+                  tx.set(
+                    docRef,
+                    withServerWriteMeta({
+                      ...currentOp.payload,
+                      recentDeltaOps: [token],
+                    }),
+                    { merge: true }
+                  );
+                }
+              });
+            }
+          })(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('write-timeout')), 8000)
+          ),
+        ]);
+
+        removeOutboxOperationById(currentOp.id);
+        flushed++;
+      } catch (err: any) {
+        if (isNetworkUnavailableError(err)) {
+          return {
+            flushed,
+            remaining: getOfflineOutbox().length,
+            offline: true,
+          };
+        }
+        console.warn('[OfflineOutbox] Operation skipped or failed:', currentOp, err);
+      }
+    }
+
+    if (flushed > 0) {
+      try {
+        localStorage.setItem(LAST_SYNC_CHECK_STORAGE_KEY, getSyncedNowIso());
+      } catch {}
+    }
+
+    return {
+      flushed,
+      remaining: getOfflineOutbox().length,
+      offline: false,
+    };
+  })();
+
+  try {
+    return await outboxFlushPromise;
+  } finally {
+    outboxFlushPromise = null;
+  }
+}
+
+async function queueAndSyncOperation(
+  op: Omit<OfflineOutboxOperation, 'id' | 'createdAt'>
+): Promise<void> {
+  enqueueOfflineOperation(op);
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    await flushOfflineOutbox();
+  }
+}
+
+/**
+ * Save or update a single inventory item to cloud Firestore (via persistent offline outbox)
+ */
+export async function saveItemToFirestore(item: InventoryItem): Promise<void> {
+  const payload = sanitizeForFirestore({
+    ...item,
+    updatedAt: item.updatedAt || getSyncedNowIso(),
+  });
+  await queueAndSyncOperation({
+    opType: 'upsert',
+    collection: 'items',
+    docId: item.id,
+    label: `Item: ${item.name}`,
+    payload,
+    updatedAt: payload.updatedAt,
+  });
+}
+
+/**
+ * Atomically adjusts a single item's stock quantity via the offline outbox & Firestore transaction
+ */
+export async function adjustItemStockDeltaInFirestore(
+  updatedItem: InventoryItem,
+  delta: number,
+  lastRestocked?: string
+): Promise<void> {
+  const updatedAt = updatedItem.updatedAt || getSyncedNowIso();
+  await queueAndSyncOperation({
+    opType: 'stock_delta',
+    collection: 'items',
+    docId: updatedItem.id,
+    label: `Stock ${delta >= 0 ? `+${delta}` : delta}: ${updatedItem.name}`,
+    delta,
+    payload: sanitizeForFirestore({ ...updatedItem, updatedAt }),
+    updatedAt,
+    lastRestocked,
+  });
+}
+
+/**
+ * Atomically adjusts multiple items' stock quantities via the offline outbox & Firestore transactions
+ */
+export async function adjustItemsStockDeltaBatchInFirestore(
+  adjustments: Array<{ item: InventoryItem; delta: number; lastRestocked?: string }>
+): Promise<number> {
+  if (!adjustments || adjustments.length === 0) return 0;
+  for (const adj of adjustments) {
+    const updatedAt = adj.item.updatedAt || getSyncedNowIso();
+    enqueueOfflineOperation({
+      opType: 'stock_delta',
+      collection: 'items',
+      docId: adj.item.id,
+      label: `Stock ${adj.delta >= 0 ? `+${adj.delta}` : adj.delta}: ${adj.item.name}`,
+      delta: adj.delta,
+      payload: sanitizeForFirestore({ ...adj.item, updatedAt }),
+      updatedAt,
+      lastRestocked: adj.lastRestocked,
+    });
+  }
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    await flushOfflineOutbox();
+  }
+  return adjustments.length;
+}
+
+/**
+ * Save multiple updated inventory items to Firestore via outbox, preserving timestamps
+ */
+export async function saveItemsBatchToFirestore(items: InventoryItem[]): Promise<number> {
+  if (!items || items.length === 0) return 0;
+  for (const item of items) {
+    const updatedAt = item.updatedAt || getSyncedNowIso();
+    enqueueOfflineOperation({
+      opType: 'upsert',
+      collection: 'items',
+      docId: item.id,
+      label: `Item: ${item.name}`,
+      payload: sanitizeForFirestore({ ...item, updatedAt }),
+      updatedAt,
+    });
+  }
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    await flushOfflineOutbox();
+  }
+  return items.length;
+}
+
+/**
+ * Timestamp-safe merge between local items and remote Firestore items.
+ * Never overwrites a newer local record or a pending offline outbox item with stale cloud data.
+ */
+export function mergeRemoteItemsByTimestamp(
+  currentItems: InventoryItem[],
+  remoteItems: InventoryItem[],
+  deletedIds: Set<string>,
+  pendingOutboxIds?: Set<string>
+): {
+  merged: InventoryItem[];
+  hasChanges: boolean;
+  localNewerItems: InventoryItem[];
+} {
+  const map = new Map<string, InventoryItem>();
+  currentItems.forEach((it) => {
+    if (!deletedIds.has(it.id)) {
+      map.set(it.id, it);
+    }
+  });
+
+  let hasChanges = false;
+  const localNewerItems: InventoryItem[] = [];
+
+  const toMillis = (iso?: string): number => {
+    if (!iso) return 0;
+    const ms = Date.parse(iso);
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+
+  remoteItems.forEach((remote) => {
+    if (deletedIds.has(remote.id)) return;
+    if (pendingOutboxIds?.has(remote.id)) return;
+
+    const existing = map.get(remote.id);
+    if (!existing) {
+      map.set(remote.id, remote);
+      hasChanges = true;
+      return;
+    }
+
+    const localMs = toMillis(existing.updatedAt);
+    const remoteMs = toMillis(remote.updatedAt);
+
+    if (remoteMs > localMs) {
+      map.set(remote.id, remote);
+      hasChanges = true;
+    } else if (localMs > remoteMs) {
+      // Local record is strictly newer (e.g., deduction saved locally before outbox/sync)
+      localNewerItems.push(existing);
+    }
+  });
+
+  return {
+    merged: hasChanges ? Array.from(map.values()) : currentItems,
+    hasChanges,
+    localNewerItems,
+  };
+}
+
+/**
+ * Delete an inventory item from cloud Firestore (via persistent offline outbox)
  */
 export async function deleteItemFromFirestore(itemId: string): Promise<void> {
-  const itemRef = doc(db, 'items', itemId);
-  await deleteDoc(itemRef);
+  await queueAndSyncOperation({
+    opType: 'delete',
+    collection: 'items',
+    docId: itemId,
+    label: `Delete item ${itemId}`,
+    updatedAt: getSyncedNowIso(),
+  });
 }
 
 /**
@@ -83,13 +677,18 @@ export async function uploadAllItemsToFirestore(items: InventoryItem[]): Promise
   if (!items || items.length === 0) return 0;
   let count = 0;
   const chunkSize = 400; // Under Firestore's 500 limit
+  const now = getSyncedNowIso();
 
   for (let i = 0; i < items.length; i += chunkSize) {
     const chunk = items.slice(i, i + chunkSize);
     const batch = writeBatch(db);
     for (const item of chunk) {
       const ref = doc(db, 'items', item.id);
-      batch.set(ref, sanitizeForFirestore({ ...item, updatedAt: new Date().toISOString() }), { merge: true });
+      batch.set(
+        ref,
+        withServerWriteMeta({ ...item, updatedAt: item.updatedAt || now }),
+        { merge: true }
+      );
       count++;
     }
     await batch.commit();
@@ -103,9 +702,9 @@ export async function uploadAllItemsToFirestore(items: InventoryItem[]): Promise
 export async function fetchRemoteItems(): Promise<InventoryItem[]> {
   const snap = await getDocs(collection(db, 'items'));
   const list: InventoryItem[] = [];
+  const isConfirmedServer = !snap.metadata.fromCache;
   snap.forEach((d) => {
-    const data = d.data() as InventoryItem;
-    list.push({ ...data, id: d.id || data.id });
+    list.push(extractCleanDocData<InventoryItem>(d, isConfirmedServer));
   });
   return list;
 }
@@ -123,9 +722,9 @@ export function subscribeToRemoteItems(
     itemsCol,
     (snapshot) => {
       const remoteItems: InventoryItem[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as InventoryItem;
-        remoteItems.push({ ...data, id: d.id || data.id });
+        remoteItems.push(extractCleanDocData<InventoryItem>(d, isConfirmedServer));
       });
       onItemsChange(remoteItems);
     },
@@ -137,15 +736,396 @@ export function subscribeToRemoteItems(
 }
 
 /**
- * Save an audit stock movement to Firestore
+ * Save an audit stock movement to Firestore (via persistent offline outbox)
  */
 export async function saveMovementToFirestore(movement: StockMovement): Promise<void> {
   try {
-    const movRef = doc(db, 'stock_movements', movement.id);
-    await setDoc(movRef, movement, { merge: true });
+    const payload = sanitizeForFirestore(movement);
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'stock_movements',
+      docId: movement.id,
+      label: `Movement: ${movement.itemName} (${movement.quantityDelta >= 0 ? `+${movement.quantityDelta}` : movement.quantityDelta})`,
+      payload,
+      updatedAt: movement.timestamp || getSyncedNowIso(),
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to log stock movement:', err);
   }
+}
+
+/**
+ * Delete a stock movement audit entry from Firestore (via persistent offline outbox)
+ */
+export async function deleteMovementFromFirestore(movementId: string): Promise<void> {
+  try {
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'stock_movements',
+      docId: movementId,
+      label: `Delete movement ${movementId}`,
+      updatedAt: getSyncedNowIso(),
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to delete stock movement:', err);
+  }
+}
+
+/**
+ * Upload all stock movements to Firestore in batches
+ */
+export async function uploadAllMovementsToFirestore(movements: StockMovement[]): Promise<number> {
+  if (!movements || movements.length === 0) return 0;
+  let count = 0;
+  const chunkSize = 400;
+  for (let i = 0; i < movements.length; i += chunkSize) {
+    const chunk = movements.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const mov of chunk) {
+      const ref = doc(db, 'stock_movements', mov.id);
+      batch.set(ref, withServerWriteMeta(mov), { merge: true });
+      count++;
+    }
+    await batch.commit();
+  }
+  return count;
+}
+
+/**
+ * Subscribe to real-time stock movements in Firestore
+ */
+export function subscribeToRemoteMovements(
+  onMovementsChange: (movements: StockMovement[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const movQuery = query(
+    collection(db, 'stock_movements'),
+    orderBy('timestamp', 'desc'),
+    limit(300)
+  );
+  return onSnapshot(
+    movQuery,
+    (snapshot) => {
+      const remoteMovements: StockMovement[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+      snapshot.forEach((d) => {
+        remoteMovements.push(extractCleanDocData<StockMovement>(d, isConfirmedServer));
+      });
+      remoteMovements.sort(
+        (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+      );
+      onMovementsChange(remoteMovements);
+    },
+    (error) => {
+      console.warn('[Firestore] Realtime stock movements listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+// --- POS Receipts & Sales Slips Sync ---
+
+export async function saveReceiptToFirestore(receipt: ReceiptData): Promise<void> {
+  try {
+    const updatedAt = receipt.updatedAt || getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...receipt,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'receipts',
+      docId: receipt.id,
+      label: `Receipt #${receipt.receiptNumber}`,
+      payload,
+      updatedAt,
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to save receipt:', err);
+  }
+}
+
+export async function deleteReceiptFromFirestore(receiptId: string): Promise<void> {
+  try {
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'receipts',
+      docId: receiptId,
+      label: `Delete receipt ${receiptId}`,
+      updatedAt: getSyncedNowIso(),
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to delete receipt:', err);
+  }
+}
+
+export async function uploadAllReceiptsToFirestore(receipts: ReceiptData[]): Promise<number> {
+  if (!receipts || receipts.length === 0) return 0;
+  let count = 0;
+  const chunkSize = 400;
+  const now = getSyncedNowIso();
+  for (let i = 0; i < receipts.length; i += chunkSize) {
+    const chunk = receipts.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const rec of chunk) {
+      const ref = doc(db, 'receipts', rec.id);
+      batch.set(
+        ref,
+        withServerWriteMeta({ ...rec, updatedAt: rec.updatedAt || now }),
+        { merge: true }
+      );
+      count++;
+    }
+    await batch.commit();
+  }
+  return count;
+}
+
+export function subscribeToRemoteReceipts(
+  onReceiptsChange: (receipts: ReceiptData[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const recQuery = query(
+    collection(db, 'receipts'),
+    orderBy('date', 'desc'),
+    limit(300)
+  );
+  return onSnapshot(
+    recQuery,
+    (snapshot) => {
+      const remoteReceipts: ReceiptData[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+      snapshot.forEach((d) => {
+        remoteReceipts.push(extractCleanDocData<ReceiptData>(d, isConfirmedServer));
+      });
+      remoteReceipts.sort(
+        (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+      );
+      onReceiptsChange(remoteReceipts);
+    },
+    (error) => {
+      console.warn('[Firestore] Realtime receipts listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+// --- Purchase Orders Sync ---
+
+export async function savePurchaseOrderToFirestore(po: PurchaseOrder): Promise<void> {
+  try {
+    const updatedAt = po.updatedAt || getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...po,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'purchase_orders',
+      docId: po.id,
+      label: `PO #${po.poNumber}`,
+      payload,
+      updatedAt,
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to save purchase order:', err);
+  }
+}
+
+export async function deletePurchaseOrderFromFirestore(poId: string): Promise<void> {
+  try {
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'purchase_orders',
+      docId: poId,
+      label: `Delete PO ${poId}`,
+      updatedAt: getSyncedNowIso(),
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to delete purchase order:', err);
+  }
+}
+
+export async function uploadAllPurchaseOrdersToFirestore(orders: PurchaseOrder[]): Promise<number> {
+  if (!orders || orders.length === 0) return 0;
+  let count = 0;
+  const chunkSize = 400;
+  const now = getSyncedNowIso();
+  for (let i = 0; i < orders.length; i += chunkSize) {
+    const chunk = orders.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const po of chunk) {
+      const ref = doc(db, 'purchase_orders', po.id);
+      batch.set(
+        ref,
+        withServerWriteMeta({ ...po, updatedAt: po.updatedAt || now }),
+        { merge: true }
+      );
+      count++;
+    }
+    await batch.commit();
+  }
+  return count;
+}
+
+export function subscribeToRemotePurchaseOrders(
+  onOrdersChange: (orders: PurchaseOrder[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const poQuery = query(
+    collection(db, 'purchase_orders'),
+    orderBy('orderDate', 'desc'),
+    limit(200)
+  );
+  return onSnapshot(
+    poQuery,
+    (snapshot) => {
+      const remoteOrders: PurchaseOrder[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+      snapshot.forEach((d) => {
+        remoteOrders.push(extractCleanDocData<PurchaseOrder>(d, isConfirmedServer));
+      });
+      remoteOrders.sort(
+        (a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime()
+      );
+      onOrdersChange(remoteOrders);
+    },
+    (error) => {
+      console.warn('[Firestore] Realtime purchase orders listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+// --- Suppliers Directory Sync ---
+
+export async function saveSupplierToFirestore(supplier: Supplier): Promise<void> {
+  try {
+    const updatedAt = supplier.updatedAt || getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...supplier,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'suppliers',
+      docId: supplier.id,
+      label: `Supplier: ${supplier.name}`,
+      payload,
+      updatedAt,
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to save supplier:', err);
+  }
+}
+
+export async function deleteSupplierFromFirestore(supplierId: string): Promise<void> {
+  try {
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'suppliers',
+      docId: supplierId,
+      label: `Delete supplier ${supplierId}`,
+      updatedAt: getSyncedNowIso(),
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to delete supplier:', err);
+  }
+}
+
+export async function uploadAllSuppliersToFirestore(suppliers: Supplier[]): Promise<number> {
+  if (!suppliers || suppliers.length === 0) return 0;
+  let count = 0;
+  const chunkSize = 400;
+  const now = getSyncedNowIso();
+  for (let i = 0; i < suppliers.length; i += chunkSize) {
+    const chunk = suppliers.slice(i, i + chunkSize);
+    const batch = writeBatch(db);
+    for (const sup of chunk) {
+      const ref = doc(db, 'suppliers', sup.id);
+      batch.set(
+        ref,
+        withServerWriteMeta({ ...sup, updatedAt: sup.updatedAt || now }),
+        { merge: true }
+      );
+      count++;
+    }
+    await batch.commit();
+  }
+  return count;
+}
+
+export function subscribeToRemoteSuppliers(
+  onSuppliersChange: (suppliers: Supplier[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const supCol = collection(db, 'suppliers');
+  return onSnapshot(
+    supCol,
+    (snapshot) => {
+      const remoteSuppliers: Supplier[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+      snapshot.forEach((d) => {
+        remoteSuppliers.push(extractCleanDocData<Supplier>(d, isConfirmedServer));
+      });
+      onSuppliersChange(remoteSuppliers);
+    },
+    (error) => {
+      console.warn('[Firestore] Realtime suppliers listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+// --- Cloud Store Settings Sync (app_config/store_settings) ---
+
+export async function saveStoreSettingsToFirestore(settings: AppSettings): Promise<void> {
+  try {
+    const { theme: _localTheme, ...cloudFields } = settings;
+    const updatedAt = getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...cloudFields,
+      updatedAt,
+    });
+    if (typeof payload.customLogoUrl === 'string' && payload.customLogoUrl.length > 900000) {
+      delete payload.customLogoUrl;
+    }
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'app_config',
+      docId: 'store_settings',
+      label: 'Store Settings',
+      payload,
+      updatedAt,
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to save store settings:', err);
+  }
+}
+
+export function subscribeToStoreSettings(
+  onSettingsChange: (remoteSettings: Partial<AppSettings>) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const settingsRef = doc(db, 'app_config', 'store_settings');
+  return onSnapshot(
+    settingsRef,
+    (snapshot) => {
+      if (snapshot.exists()) {
+        const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+        const data = stripServerWriteMeta<Partial<AppSettings>>(
+          (snapshot.data() || {}) as Record<string, any>,
+          isConfirmedServer
+        );
+        const { theme: _ignoredTheme, ...cloudFields } = data;
+        onSettingsChange(cloudFields);
+      }
+    },
+    (error) => {
+      console.warn('[Firestore] Realtime store settings listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
 }
 
 /**
@@ -153,8 +1133,19 @@ export async function saveMovementToFirestore(movement: StockMovement): Promise<
  */
 export async function saveExpenseToFirestore(expense: DailyExpense): Promise<void> {
   try {
-    const expRef = doc(db, 'expenses', expense.id);
-    await setDoc(expRef, expense, { merge: true });
+    const updatedAt = getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...expense,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'expenses',
+      docId: expense.id,
+      label: `Expense: ${expense.description || expense.category}`,
+      payload,
+      updatedAt,
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to save expense:', err);
   }
@@ -165,8 +1156,13 @@ export async function saveExpenseToFirestore(expense: DailyExpense): Promise<voi
  */
 export async function deleteExpenseFromFirestore(expenseId: string): Promise<void> {
   try {
-    const expRef = doc(db, 'expenses', expenseId);
-    await deleteDoc(expRef);
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'expenses',
+      docId: expenseId,
+      label: `Delete expense ${expenseId}`,
+      updatedAt: getSyncedNowIso(),
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to delete expense:', err);
   }
@@ -179,14 +1175,18 @@ export function subscribeToRemoteExpenses(
   onExpensesChange: (expenses: DailyExpense[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const expCol = collection(db, 'expenses');
+  const expQuery = query(
+    collection(db, 'expenses'),
+    orderBy('date', 'desc'),
+    limit(300)
+  );
   return onSnapshot(
-    expCol,
+    expQuery,
     (snapshot) => {
       const remoteExpenses: DailyExpense[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as DailyExpense;
-        remoteExpenses.push({ ...data, id: d.id || data.id });
+        remoteExpenses.push(extractCleanDocData<DailyExpense>(d, isConfirmedServer));
       });
       onExpensesChange(remoteExpenses);
     },
@@ -202,8 +1202,19 @@ export function subscribeToRemoteExpenses(
  */
 export async function saveDepositToFirestore(deposit: BankDeposit): Promise<void> {
   try {
-    const depRef = doc(db, 'bank_deposits', deposit.id);
-    await setDoc(depRef, deposit, { merge: true });
+    const updatedAt = getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...deposit,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'bank_deposits',
+      docId: deposit.id,
+      label: `Bank Deposit: ${deposit.bankName}`,
+      payload,
+      updatedAt,
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to save bank deposit:', err);
   }
@@ -214,8 +1225,13 @@ export async function saveDepositToFirestore(deposit: BankDeposit): Promise<void
  */
 export async function deleteDepositFromFirestore(depositId: string): Promise<void> {
   try {
-    const depRef = doc(db, 'bank_deposits', depositId);
-    await deleteDoc(depRef);
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'bank_deposits',
+      docId: depositId,
+      label: `Delete bank deposit ${depositId}`,
+      updatedAt: getSyncedNowIso(),
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to delete bank deposit:', err);
   }
@@ -228,14 +1244,18 @@ export function subscribeToRemoteDeposits(
   onDepositsChange: (deposits: BankDeposit[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const depCol = collection(db, 'bank_deposits');
+  const depQuery = query(
+    collection(db, 'bank_deposits'),
+    orderBy('date', 'desc'),
+    limit(300)
+  );
   return onSnapshot(
-    depCol,
+    depQuery,
     (snapshot) => {
       const remoteDeposits: BankDeposit[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as BankDeposit;
-        remoteDeposits.push({ ...data, id: d.id || data.id });
+        remoteDeposits.push(extractCleanDocData<BankDeposit>(d, isConfirmedServer));
       });
       onDepositsChange(remoteDeposits);
     },
@@ -247,12 +1267,161 @@ export function subscribeToRemoteDeposits(
 }
 
 /**
+ * Save a credit customer debt repayment to Firestore
+ */
+export async function saveCreditPaymentToFirestore(payment: CreditCustomerPayment): Promise<void> {
+  try {
+    const updatedAt = getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...payment,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'credit_payments',
+      docId: payment.id,
+      label: `Credit Payment: ${payment.customerName}`,
+      payload,
+      updatedAt,
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to save credit customer payment:', err);
+  }
+}
+
+/**
+ * Delete a credit customer debt repayment record from Firestore
+ */
+export async function deleteCreditPaymentFromFirestore(paymentId: string): Promise<void> {
+  try {
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'credit_payments',
+      docId: paymentId,
+      label: `Delete credit payment ${paymentId}`,
+      updatedAt: getSyncedNowIso(),
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to delete credit customer payment:', err);
+  }
+}
+
+/**
+ * Subscribe to real-time credit customer payments in Firestore
+ */
+export function subscribeToRemoteCreditPayments(
+  onPaymentsChange: (payments: CreditCustomerPayment[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const payQuery = query(
+    collection(db, 'credit_payments'),
+    orderBy('date', 'desc'),
+    limit(300)
+  );
+  return onSnapshot(
+    payQuery,
+    (snapshot) => {
+      const remotePayments: CreditCustomerPayment[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+      snapshot.forEach((d) => {
+        remotePayments.push(extractCleanDocData<CreditCustomerPayment>(d, isConfirmedServer));
+      });
+      onPaymentsChange(remotePayments);
+    },
+    (error) => {
+      console.warn('[Firestore] Realtime credit payments listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+/**
+ * Save a crate return (empty bottles/crates batch) to Firestore
+ */
+export async function saveCrateReturnToFirestore(crateReturn: CrateReturn): Promise<void> {
+  try {
+    const updatedAt = getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...crateReturn,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'crate_returns',
+      docId: crateReturn.id,
+      label: `Crate Return: ${crateReturn.brand}`,
+      payload,
+      updatedAt,
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to save crate return:', err);
+  }
+}
+
+/**
+ * Delete a crate return record from Firestore
+ */
+export async function deleteCrateReturnFromFirestore(returnId: string): Promise<void> {
+  try {
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'crate_returns',
+      docId: returnId,
+      label: `Delete crate return ${returnId}`,
+      updatedAt: getSyncedNowIso(),
+    });
+  } catch (err) {
+    console.warn('[Firestore] Failed to delete crate return:', err);
+  }
+}
+
+/**
+ * Subscribe to real-time crate returns in Firestore
+ */
+export function subscribeToRemoteCrateReturns(
+  onReturnsChange: (returns: CrateReturn[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const crateQuery = query(
+    collection(db, 'crate_returns'),
+    orderBy('date', 'desc'),
+    limit(300)
+  );
+  return onSnapshot(
+    crateQuery,
+    (snapshot) => {
+      const remoteReturns: CrateReturn[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+      snapshot.forEach((d) => {
+        remoteReturns.push(extractCleanDocData<CrateReturn>(d, isConfirmedServer));
+      });
+      onReturnsChange(remoteReturns);
+    },
+    (error) => {
+      console.warn('[Firestore] Realtime crate returns listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+/**
  * Save a sales rep dispatch record to Firestore
  */
 export async function saveDispatchToFirestore(dispatch: SalesRepDispatch): Promise<void> {
   try {
-    const dispRef = doc(db, 'sales_rep_dispatches', dispatch.id);
-    await setDoc(dispRef, dispatch, { merge: true });
+    const updatedAt = getSyncedNowIso();
+    const payload = sanitizeForFirestore({
+      ...dispatch,
+      updatedAt,
+    });
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'sales_rep_dispatches',
+      docId: dispatch.id,
+      label: `Dispatch #${dispatch.dispatchNumber}`,
+      payload,
+      updatedAt,
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to save sales rep dispatch:', err);
   }
@@ -263,8 +1432,13 @@ export async function saveDispatchToFirestore(dispatch: SalesRepDispatch): Promi
  */
 export async function deleteDispatchFromFirestore(dispatchId: string): Promise<void> {
   try {
-    const dispRef = doc(db, 'sales_rep_dispatches', dispatchId);
-    await deleteDoc(dispRef);
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'sales_rep_dispatches',
+      docId: dispatchId,
+      label: `Delete dispatch ${dispatchId}`,
+      updatedAt: getSyncedNowIso(),
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to delete sales rep dispatch:', err);
   }
@@ -277,14 +1451,18 @@ export function subscribeToRemoteDispatches(
   onDispatchesChange: (dispatches: SalesRepDispatch[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const dispCol = collection(db, 'sales_rep_dispatches');
+  const dispQuery = query(
+    collection(db, 'sales_rep_dispatches'),
+    orderBy('createdAt', 'desc'),
+    limit(200)
+  );
   return onSnapshot(
-    dispCol,
+    dispQuery,
     (snapshot) => {
       const remoteDispatches: SalesRepDispatch[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as SalesRepDispatch;
-        remoteDispatches.push({ ...data, id: d.id || data.id });
+        remoteDispatches.push(extractCleanDocData<SalesRepDispatch>(d, isConfirmedServer));
       });
       onDispatchesChange(remoteDispatches);
     },
@@ -300,8 +1478,15 @@ export function subscribeToRemoteDispatches(
  */
 export async function saveUserToFirestore(user: AppUser): Promise<void> {
   try {
-    const userRef = doc(db, 'users', user.id);
-    await setDoc(userRef, user, { merge: true });
+    const payload = sanitizeForFirestore(user);
+    await queueAndSyncOperation({
+      opType: 'upsert',
+      collection: 'users',
+      docId: user.id,
+      label: `User: ${user.name}`,
+      payload,
+      updatedAt: getSyncedNowIso(),
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to save user:', err);
   }
@@ -312,8 +1497,13 @@ export async function saveUserToFirestore(user: AppUser): Promise<void> {
  */
 export async function deleteUserFromFirestore(userId: string): Promise<void> {
   try {
-    const userRef = doc(db, 'users', userId);
-    await deleteDoc(userRef);
+    await queueAndSyncOperation({
+      opType: 'delete',
+      collection: 'users',
+      docId: userId,
+      label: `Delete user ${userId}`,
+      updatedAt: getSyncedNowIso(),
+    });
   } catch (err) {
     console.warn('[Firestore] Failed to delete user:', err);
   }
@@ -328,11 +1518,24 @@ export async function uploadAllUsersToFirestore(users: AppUser[]): Promise<numbe
   const batch = writeBatch(db);
   for (const user of users) {
     const ref = doc(db, 'users', user.id);
-    batch.set(ref, user, { merge: true });
+    batch.set(ref, withServerWriteMeta(user), { merge: true });
     count++;
   }
   await batch.commit();
   return count;
+}
+
+/**
+ * Fetch all staff users once from Firestore (used for new-device boot hydration)
+ */
+export async function fetchRemoteUsers(): Promise<AppUser[]> {
+  const snap = await getDocs(collection(db, 'users'));
+  const remoteUsers: AppUser[] = [];
+  const isConfirmedServer = !snap.metadata.fromCache;
+  snap.forEach((d) => {
+    remoteUsers.push(extractCleanDocData<AppUser>(d, isConfirmedServer));
+  });
+  return remoteUsers;
 }
 
 /**
@@ -347,9 +1550,9 @@ export function subscribeToRemoteUsers(
     usersCol,
     (snapshot) => {
       const remoteUsers: AppUser[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as AppUser;
-        remoteUsers.push({ ...data, id: d.id || data.id });
+        remoteUsers.push(extractCleanDocData<AppUser>(d, isConfirmedServer));
       });
       if (remoteUsers.length > 0) {
         onUsersChange(remoteUsers);
@@ -368,7 +1571,7 @@ export function subscribeToRemoteUsers(
 export async function saveSupervisorPresenceToFirestore(presence: SupervisorPresence): Promise<void> {
   try {
     const presRef = doc(db, 'supervisor_presences', presence.id);
-    await setDoc(presRef, presence, { merge: true });
+    await setDoc(presRef, withServerWriteMeta(presence), { merge: true });
   } catch (err) {
     console.warn('[Firestore] Failed to update supervisor presence:', err);
   }
@@ -398,13 +1601,14 @@ export function subscribeToSupervisorPresences(
     presCol,
     (snapshot) => {
       const remotePresences: SupervisorPresence[] = [];
-      const now = Date.now();
+      const now = getSyncedNowMs();
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as SupervisorPresence;
+        const clean = extractCleanDocData<SupervisorPresence>(d, isConfirmedServer);
         // Keep presences seen within the last 5 minutes as online
-        const lastSeenMs = new Date(data.lastSeen).getTime();
+        const lastSeenMs = new Date(clean.lastSeen).getTime();
         if (now - lastSeenMs < 5 * 60 * 1000) {
-          remotePresences.push({ ...data, id: d.id || data.id });
+          remotePresences.push(clean);
         }
       });
       onPresencesChange(remotePresences);
@@ -422,7 +1626,7 @@ export function subscribeToSupervisorPresences(
 export async function logActivityEventToFirestore(event: ActivityEvent): Promise<void> {
   try {
     const eventRef = doc(db, 'activity_events', event.id);
-    await setDoc(eventRef, event, { merge: true });
+    await setDoc(eventRef, withServerWriteMeta(event), { merge: true });
   } catch (err) {
     console.warn('[Firestore] Failed to log activity event:', err);
   }
@@ -435,14 +1639,18 @@ export function subscribeToActivityEvents(
   onEventsChange: (events: ActivityEvent[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const eventsCol = collection(db, 'activity_events');
+  const eventsQuery = query(
+    collection(db, 'activity_events'),
+    orderBy('timestamp', 'desc'),
+    limit(100)
+  );
   return onSnapshot(
-    eventsCol,
+    eventsQuery,
     (snapshot) => {
       const remoteEvents: ActivityEvent[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as ActivityEvent;
-        remoteEvents.push({ ...data, id: d.id || data.id });
+        remoteEvents.push(extractCleanDocData<ActivityEvent>(d, isConfirmedServer));
       });
       // Sort newest first
       remoteEvents.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -495,7 +1703,7 @@ export async function ensureCloudDevPasswordInitialized(): Promise<DevSecurityCo
   try {
     const snap = await getDoc(configRef);
     if (snap.exists()) {
-      const data = snap.data() as DevSecurityConfig;
+      const data = extractCleanDocData<DevSecurityConfig>(snap, !snap.metadata.fromCache);
       // If it was seeded with an old placeholder by system initialization, refresh it with exact hash
       if (data && data.passwordHash && data.updatedBy !== 'System Initialization') {
         try {
@@ -508,10 +1716,10 @@ export async function ensureCloudDevPasswordInitialized(): Promise<DevSecurityCo
     const initialConfig: DevSecurityConfig = {
       id: 'dev_security',
       passwordHash: defaultHash,
-      updatedAt: new Date().toISOString(),
+      updatedAt: getSyncedNowIso(),
       updatedBy: 'Initial Seed',
     };
-    await setDoc(configRef, initialConfig, { merge: true });
+    await setDoc(configRef, withServerWriteMeta(initialConfig), { merge: true });
     try {
       localStorage.setItem('win_inv_dev_security_cache', JSON.stringify(initialConfig));
     } catch {}
@@ -530,7 +1738,7 @@ export async function ensureCloudDevPasswordInitialized(): Promise<DevSecurityCo
     return {
       id: 'dev_security',
       passwordHash: defaultHash,
-      updatedAt: new Date().toISOString(),
+      updatedAt: getSyncedNowIso(),
       updatedBy: 'Default Fallback',
     };
   }
@@ -557,16 +1765,16 @@ export async function verifyCloudDevPassword(candidatePassword: string): Promise
     }
 
     if (snap && snap.exists()) {
-      const config = snap.data() as DevSecurityConfig;
+      const config = extractCleanDocData<DevSecurityConfig>(snap, !snap.metadata.fromCache);
       // If document was never manually changed by user, ensure initial password works and repair hash
       if (config && config.updatedBy === 'System Initialization') {
         const fixedConfig: DevSecurityConfig = {
           id: 'dev_security',
           passwordHash: defaultHash,
-          updatedAt: new Date().toISOString(),
+          updatedAt: getSyncedNowIso(),
           updatedBy: 'Initial Seed',
         };
-        await setDoc(configRef, fixedConfig, { merge: true });
+        await setDoc(configRef, withServerWriteMeta(fixedConfig), { merge: true });
         try {
           localStorage.setItem('win_inv_dev_security_cache', JSON.stringify(fixedConfig));
         } catch {}
@@ -631,13 +1839,13 @@ export async function updateCloudDevPassword(
   const updatedConfig: DevSecurityConfig = {
     id: 'dev_security',
     passwordHash: newHash,
-    updatedAt: new Date().toISOString(),
+    updatedAt: getSyncedNowIso(),
     updatedBy: operatorName,
   };
 
   try {
     const configRef = doc(db, 'app_config', 'dev_security');
-    await setDoc(configRef, updatedConfig, { merge: true });
+    await setDoc(configRef, withServerWriteMeta(updatedConfig), { merge: true });
     try {
       localStorage.setItem('win_inv_dev_security_cache', JSON.stringify(updatedConfig));
     } catch {}
@@ -657,7 +1865,7 @@ export async function updateCloudDevPassword(
 
 // --- Active Device Session & Login Tracking (Firestore active_devices) ---
 
-export const APP_BUILD_VERSION = '1.2.11';
+export const APP_BUILD_VERSION = '1.2.12';
 
 /**
  * Generates or retrieves a persistent unique ID for this device/browser instance
@@ -679,6 +1887,12 @@ export function getOrCreateLocalDeviceId(): string {
   } catch {
     return 'DEV-LOCAL01';
   }
+}
+
+export const MASTER_DEVICE_ID = 'DEV-0B4CAC';
+
+export function isMasterDevice(): boolean {
+  return getOrCreateLocalDeviceId() === MASTER_DEVICE_ID;
 }
 
 /**
@@ -754,48 +1968,83 @@ export function setLocalDeviceName(name: string): string {
   return clean;
 }
 
+const HEARTBEAT_THROTTLE_MS = 3 * 60 * 1000; // Minimum 3 min between non-forced 'online' heartbeats
+let lastDeviceHeartbeatMeta: {
+  userId: string;
+  status: 'online' | 'offline';
+  deviceName: string;
+  timestampMs: number;
+} | null = null;
+
 /**
  * Registers or heartbeats the current device's login status in Firestore (`active_devices/{deviceId}`)
  */
 export async function upsertActiveDeviceSession(
   user: AppUser | null,
   status: 'online' | 'offline',
-  customDeviceName?: string
+  customDeviceName?: string,
+  force = false
 ): Promise<ActiveDeviceSession | null> {
   const deviceId = getOrCreateLocalDeviceId();
   const { platform, osInfo } = detectDevicePlatformAndOS();
   const deviceName = customDeviceName ? setLocalDeviceName(customDeviceName) : getLocalDeviceName();
-  const now = new Date().toISOString();
+  const effectiveStatus: 'online' | 'offline' = user ? status : 'offline';
+  const effectiveUserId = user?.id || 'signed_out';
+  const rawNowMs = Date.now();
+
+  if (
+    !force &&
+    !customDeviceName &&
+    effectiveStatus === 'online' &&
+    lastDeviceHeartbeatMeta &&
+    lastDeviceHeartbeatMeta.userId === effectiveUserId &&
+    lastDeviceHeartbeatMeta.status === effectiveStatus &&
+    lastDeviceHeartbeatMeta.deviceName === deviceName &&
+    rawNowMs - lastDeviceHeartbeatMeta.timestampMs < HEARTBEAT_THROTTLE_MS
+  ) {
+    return null;
+  }
+
+  const now = getSyncedNowIso();
 
   let loginTime = now;
   try {
     const savedLogin = sessionStorage.getItem('win_inv_device_login_time');
-    if (savedLogin && status === 'online') {
+    if (savedLogin && effectiveStatus === 'online') {
       loginTime = savedLogin;
-    } else if (status === 'online') {
+    } else if (effectiveStatus === 'online') {
       sessionStorage.setItem('win_inv_device_login_time', now);
     }
   } catch {}
 
+  const isMaster = deviceId === MASTER_DEVICE_ID;
   const sessionPayload: ActiveDeviceSession = {
     id: deviceId,
     deviceName,
     platform,
     osInfo,
-    userId: user?.id || 'signed_out',
+    userId: effectiveUserId,
     userName: user?.name || 'Signed Out (Lock Screen)',
     userRole: user?.role || 'sales_manager',
     userEmail: user?.email || '',
     location: user?.location || 'Main Warehouse / POS',
     appVersion: APP_BUILD_VERSION,
-    status: user ? status : 'offline',
+    status: effectiveStatus,
     loginTime,
     lastActive: now,
+    isMaster,
+    syncRole: isMaster ? 'master' : 'replica',
   };
 
   try {
     const ref = doc(db, 'active_devices', deviceId);
-    await setDoc(ref, sanitizeForFirestore(sessionPayload), { merge: true });
+    await setDoc(ref, withServerWriteMeta(sessionPayload), { merge: true });
+    lastDeviceHeartbeatMeta = {
+      userId: effectiveUserId,
+      status: effectiveStatus,
+      deviceName,
+      timestampMs: rawNowMs,
+    };
     return sessionPayload;
   } catch (err) {
     console.warn('[Firestore] Failed to heartbeat active device session:', err);
@@ -812,9 +2061,9 @@ export async function revokeDeviceSessionInFirestore(deviceSession: ActiveDevice
     const updated: ActiveDeviceSession = {
       ...deviceSession,
       status: 'revoked',
-      lastActive: new Date().toISOString(),
+      lastActive: getSyncedNowIso(),
     };
-    await setDoc(ref, sanitizeForFirestore(updated), { merge: true });
+    await setDoc(ref, withServerWriteMeta(updated), { merge: true });
   } catch (err) {
     console.warn('[Firestore] Failed to revoke device session:', err);
   }
@@ -837,9 +2086,9 @@ export async function renameDeviceSessionInFirestore(
     const updated: ActiveDeviceSession = {
       ...deviceSession,
       deviceName: cleanName,
-      lastActive: new Date().toISOString(),
+      lastActive: getSyncedNowIso(),
     };
-    await setDoc(ref, sanitizeForFirestore(updated), { merge: true });
+    await setDoc(ref, withServerWriteMeta(updated), { merge: true });
   } catch (err) {
     console.warn('[Firestore] Failed to rename device session:', err);
   }
@@ -869,12 +2118,9 @@ export function subscribeToActiveDevices(
     colRef,
     (snapshot) => {
       const devices: ActiveDeviceSession[] = [];
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
       snapshot.forEach((d) => {
-        const data = d.data() as ActiveDeviceSession;
-        devices.push({
-          ...data,
-          id: d.id || data.id,
-        });
+        devices.push(extractCleanDocData<ActiveDeviceSession>(d, isConfirmedServer));
       });
       // Sort online devices first, then by most recent lastActive
       devices.sort((a, b) => {
@@ -890,6 +2136,35 @@ export function subscribeToActiveDevices(
     }
   );
 }
+
+/**
+ * Subscribes only to this single workstation's document (`active_devices/{deviceId}`)
+ * for remote session revocation without reading other devices' heartbeats.
+ */
+export function subscribeToLocalDeviceSession(
+  deviceId: string,
+  onSessionChange: (session: ActiveDeviceSession | null) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const docRef = doc(db, 'active_devices', deviceId);
+  return onSnapshot(
+    docRef,
+    (snapshot) => {
+      if (!snapshot.exists()) {
+        onSessionChange(null);
+        return;
+      }
+      const isConfirmedServer = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
+      onSessionChange(extractCleanDocData<ActiveDeviceSession>(snapshot, isConfirmedServer));
+    },
+    (error) => {
+      console.warn('[Firestore] Local device session listener warning:', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
+
 
 
 

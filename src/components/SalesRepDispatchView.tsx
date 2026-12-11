@@ -32,9 +32,15 @@ import {
   Receipt,
   Wallet,
   Coins,
+  Copy,
+  Loader2,
 } from 'lucide-react';
 import { sound } from '../utils/audio';
 import { getItemPricing } from '../utils/pricing';
+import { printElementById, printDispatchSlip, downloadDispatchSlipHtml } from '../utils/print';
+import { generateBarcodeBars } from '../utils/barcode';
+import { AppLogo } from './AppLogo';
+import { getLocalTodayDateString } from '../utils/date';
 
 interface SalesRepDispatchViewProps {
   dispatches: SalesRepDispatch[];
@@ -88,6 +94,10 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
   const [isNewDispatchModalOpen, setIsNewDispatchModalOpen] = useState(false);
   const [dispatchToReconcile, setDispatchToReconcile] = useState<SalesRepDispatch | null>(null);
   const [selectedDispatchForPrint, setSelectedDispatchForPrint] = useState<SalesRepDispatch | null>(null);
+  const [slipFormat, setSlipFormat] = useState<'a4' | 'thermal80'>('a4');
+  const [isPrintingSlip, setIsPrintingSlip] = useState(false);
+  const [printSuccess, setPrintSuccess] = useState(false);
+  const [copiedSlip, setCopiedSlip] = useState(false);
   const [dispatchToDelete, setDispatchToDelete] = useState<SalesRepDispatch | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
 
@@ -95,7 +105,7 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
   const [repName, setRepName] = useState('');
   const [repPhone, setRepPhone] = useState('');
   const [vehicleOrRoute, setVehicleOrRoute] = useState('');
-  const [dispatchDate, setDispatchDate] = useState(new Date().toISOString().split('T')[0]);
+  const [dispatchDate, setDispatchDate] = useState(getLocalTodayDateString());
   const [dispatchTime, setDispatchTime] = useState(
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   );
@@ -181,7 +191,7 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
     setRepName('');
     setRepPhone('');
     setVehicleOrRoute('');
-    setDispatchDate(new Date().toISOString().split('T')[0]);
+    setDispatchDate(getLocalTodayDateString());
     setDispatchTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
     setDispatchNotes('');
     setDraftLines([]);
@@ -433,7 +443,7 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
         amountRemittedPOS: parseFloat(remittedPOS) || 0,
         totalAmountRemitted: totalRemitted,
         shortageOrExcess: shortageOrExcess,
-        dateReturned: new Date().toISOString().split('T')[0],
+        dateReturned: getLocalTodayDateString(),
         timeReturned: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         receivedAndAuditedBy: currentUser?.name || 'Warehouse Auditor',
         notes: reconcileNotes.trim() || undefined,
@@ -453,7 +463,7 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
       totalAmountRemitted: totalRemitted,
       shortageOrExcess: shortageOrExcess,
       status: 'reconciled',
-      dateReturned: new Date().toISOString().split('T')[0],
+      dateReturned: getLocalTodayDateString(),
       timeReturned: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       receivedAndAuditedBy: currentUser?.name || 'Warehouse Auditor',
       notes: reconcileNotes.trim() || undefined,
@@ -517,9 +527,91 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `sales-rep-dispatches-${new Date().toISOString().split('T')[0]}.csv`;
+    link.download = `sales-rep-dispatches-${getLocalTodayDateString()}.csv`;
     link.click();
     URL.revokeObjectURL(url);
+  };
+
+  // Print Dispatch Slip using robust offscreen iframe utility
+  const handlePrintDispatchSlip = async () => {
+    if (!selectedDispatchForPrint) return;
+    setIsPrintingSlip(true);
+    try {
+      const success = await printDispatchSlip(
+        selectedDispatchForPrint,
+        settings,
+        slipFormat
+      );
+      if (success) {
+        setPrintSuccess(true);
+        setTimeout(() => setPrintSuccess(false), 2500);
+      } else {
+        // Fallback to DOM element printing
+        await printElementById(
+          'printable-dispatch-slip',
+          `Dispatch-${selectedDispatchForPrint.dispatchNumber}`,
+          slipFormat
+        );
+      }
+    } catch (err) {
+      console.warn('[Print] Print failed, falling back to window.print()', err);
+      window.print();
+    } finally {
+      setIsPrintingSlip(false);
+    }
+  };
+
+  // Plain-text formatted copy for WhatsApp / SMS dispatch
+  const handleCopyDispatchText = () => {
+    if (!selectedDispatchForPrint) return;
+    const d = selectedDispatchForPrint;
+    const isActive = d.status === 'active';
+    const lines = [
+      `📦 *${(settings.companyName || 'INVENTORY MANAGEMENT').toUpperCase()}*`,
+      `*${isActive ? 'FIELD DISPATCH LOADING SLIP (GATE PASS)' : 'SALES REP SETTLEMENT VOUCHER'}*`,
+      `Ref: ${d.dispatchNumber}`,
+      `Date: ${d.dateDispatched} ${d.timeDispatched}`,
+      `Rep: ${d.repName} ${d.repPhone ? `(${d.repPhone})` : ''}`,
+      d.vehicleOrRoute ? `Route / Van: ${d.vehicleOrRoute}` : '',
+      `Status: ${isActive ? 'OUT ON FIELD (ACTIVE)' : 'SETTLED & RECONCILED'}`,
+      '--------------------------------',
+      'ITEMS TAKEN:',
+      ...d.items.map(
+        (it) =>
+          `• ${it.name} [${it.sku}] - ${it.quantityTaken} ${it.unit} @ ${currency}${it.unitPrice.toLocaleString()} = ${currency}${it.totalValueTaken.toLocaleString()}` +
+          (!isActive
+            ? ` | Unsold: ${it.quantityReturned || 0}, Sold: ${it.quantitySold || 0} (${currency}${(it.totalValueSold || 0).toLocaleString()})`
+            : '')
+      ),
+      '--------------------------------',
+      `TOTAL SUM TAKEN: ${currency}${d.totalSumTaken.toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+      ...(!isActive
+        ? [
+            `Minus Unsold Returns: -${currency}${d.totalUnsoldReturnedValue.toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+            `NET SALES AMOUNT DUE: ${currency}${d.netSalesDue.toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+            `Cash Remitted: ${currency}${d.amountRemittedCash.toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+            `Transfer Remitted: ${currency}${d.amountRemittedTransfer.toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+            d.amountRemittedPOS > 0
+              ? `POS Remitted: ${currency}${d.amountRemittedPOS.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+              : '',
+            `Total Money Remitted: ${currency}${d.totalAmountRemitted.toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+            d.shortageOrExcess !== 0
+              ? `Settlement Variance: ${d.shortageOrExcess < 0 ? '⚠ SHORTAGE ' : 'SURPLUS '}${currency}${Math.abs(d.shortageOrExcess).toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+              : 'Settlement Variance: Balanced (Zero Shortage)',
+            `Audited By: ${d.receivedAndAuditedBy || 'Store Auditor'}`,
+          ]
+        : [`Dispatched By: ${d.dispatchedBy}`]),
+    ].filter(Boolean);
+
+    navigator.clipboard.writeText(lines.join('\n'));
+    setCopiedSlip(true);
+    setTimeout(() => setCopiedSlip(false), 2500);
+  };
+
+  // Download Standalone HTML Voucher Slip
+  const handleDownloadDispatchHtml = () => {
+    if (!selectedDispatchForPrint) return;
+    downloadDispatchSlipHtml(selectedDispatchForPrint, settings, slipFormat);
   };
 
   return (
@@ -829,11 +921,13 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
 
                       {/* Print Voucher */}
                       <button
+                        type="button"
                         onClick={() => setSelectedDispatchForPrint(disp)}
-                        className="p-1.5 text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 bg-white dark:bg-[#323236] border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-100 transition-colors shadow-2xs"
+                        className="flex items-center space-x-1.5 px-2.5 py-1 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:text-blue-600 dark:hover:text-blue-400 bg-white dark:bg-[#323236] border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors shadow-2xs cursor-pointer"
                         title={isActive ? 'Print Outward Loading Slip / Gate Pass' : 'Print Return Settlement Voucher'}
                       >
-                        <Printer className="w-4 h-4" />
+                        <Printer className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                        <span>Print Slip</span>
                       </button>
 
                       {/* Delete Dispatch Button */}
@@ -1027,7 +1121,7 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
                     <input
                       type="text"
                       required
-                      placeholder="e.g. John Okafor, Chidinma, Musa"
+                      placeholder="e.g. Rep's name"
                       value={repName}
                       onChange={(e) => setRepName(e.target.value)}
                       className="flex-1 px-3 py-2 text-xs bg-gray-50 dark:bg-[#1e1e21] border border-gray-200 dark:border-gray-700 rounded-lg focus:ring-1 focus:ring-blue-500 dark:text-gray-100"
@@ -1145,9 +1239,10 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
                   <div className="w-24">
                     <input
                       type="number"
-                      min={1}
+                      step="any"
+                      min={0.5}
                       value={selectedQtyToAdd}
-                      onChange={(e) => setSelectedQtyToAdd(parseInt(e.target.value) || 1)}
+                      onChange={(e) => setSelectedQtyToAdd(parseFloat(e.target.value) || 0.5)}
                       placeholder="Qty"
                       className="w-full px-2.5 py-2 text-xs bg-white dark:bg-[#202023] border border-gray-200 dark:border-gray-700 rounded-lg text-center font-bold text-gray-900 dark:text-gray-100"
                     />
@@ -1203,10 +1298,11 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
                               <td className="p-2.5 text-center">
                                 <input
                                   type="number"
-                                  min={1}
+                                  step="any"
+                                  min={0.5}
                                   max={it.quantity}
                                   value={line.quantity}
-                                  onChange={(e) => handleUpdateDraftLineQty(line.itemId, parseInt(e.target.value) || 1)}
+                                  onChange={(e) => handleUpdateDraftLineQty(line.itemId, parseFloat(e.target.value) || 0.5)}
                                   className="w-16 px-1.5 py-1 text-xs text-center font-bold bg-gray-50 dark:bg-[#1e1e21] border border-gray-300 dark:border-gray-700 rounded-md"
                                 />
                               </td>
@@ -1385,11 +1481,12 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
                             <div className="inline-flex items-center space-x-1.5">
                               <input
                                 type="number"
+                                step="any"
                                 min={0}
                                 max={line.quantityTaken}
                                 value={returnedQty}
                                 onChange={(e) => {
-                                  const val = parseInt(e.target.value) || 0;
+                                  const val = parseFloat(e.target.value) || 0;
                                   setReturnInputLines((prev) => ({
                                     ...prev,
                                     [line.itemId]: Math.min(line.quantityTaken, Math.max(0, val)),
@@ -1581,191 +1678,351 @@ export const SalesRepDispatchView: React.FC<SalesRepDispatchViewProps> = ({
       {/* ========================================================================= */}
       {/* MODAL 3: PRINTABLE VOUCHER / SETTLEMENT SLIP                              */}
       {/* ========================================================================= */}
-      {selectedDispatchForPrint && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs print:p-0">
-          <div className="bg-white text-gray-900 rounded-2xl max-w-lg w-full max-h-[95vh] flex flex-col shadow-2xl overflow-hidden print:border-none print:shadow-none print:max-w-none">
-            {/* Action Bar (hidden during print) */}
-            <div className="px-5 py-3 bg-gray-100 border-b border-gray-200 flex items-center justify-between print:hidden">
-              <span className="text-xs font-bold text-gray-700">
-                {selectedDispatchForPrint.status === 'active'
-                  ? 'Field Dispatch Loading Slip (Gate Pass)'
-                  : 'Sales Rep Return & Settlement Voucher'}
-              </span>
-              <div className="flex items-center space-x-2">
-                <button
-                  onClick={() => window.print()}
-                  className="flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors"
+      {selectedDispatchForPrint && (() => {
+        const barcodeBars = generateBarcodeBars(selectedDispatchForPrint.dispatchNumber || 'DSP-001');
+        const isActive = selectedDispatchForPrint.status === 'active';
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs select-none" data-print-modal="true">
+            <div className="bg-white dark:bg-[#202020] rounded-none sm:rounded-2xl max-w-3xl w-full h-full sm:h-auto sm:max-h-[95vh] flex flex-col shadow-2xl overflow-hidden border-0 sm:border border-black/[0.1] dark:border-white/[0.1]">
+              
+              {/* Action Toolbar Header */}
+              <div className="p-3 sm:px-5 sm:py-3.5 bg-slate-100 dark:bg-slate-800/90 border-b border-black/[0.08] dark:border-white/[0.08] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 shrink-0 no-print">
+                <div className="flex items-center space-x-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                    <Printer className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center space-x-2">
+                      <h3 className="font-bold text-xs sm:text-sm text-slate-900 dark:text-slate-100 truncate">
+                        {isActive
+                          ? 'Field Dispatch Loading Slip (Gate Pass)'
+                          : 'Sales Rep Return & Settlement Voucher'}
+                      </h3>
+                      <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 font-bold shrink-0">
+                        {selectedDispatchForPrint.dispatchNumber}
+                      </span>
+                    </div>
+                    <p className="text-[10.5px] text-slate-500 truncate hidden sm:block">
+                      Rep: <strong className="text-slate-700 dark:text-slate-300">{selectedDispatchForPrint.repName}</strong> • {selectedDispatchForPrint.dateDispatched}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Right toolbar controls */}
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {/* Format Switcher: A4 vs 80mm Thermal */}
+                  <div className="flex p-0.5 rounded-lg bg-slate-200 dark:bg-slate-700 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setSlipFormat('a4')}
+                      className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                        slipFormat === 'a4'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      A4 Gate Pass
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSlipFormat('thermal80')}
+                      className={`px-2.5 py-1 rounded transition-colors cursor-pointer ${
+                        slipFormat === 'thermal80'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      80mm Thermal
+                    </button>
+                  </div>
+
+                  {/* Copy for WhatsApp / SMS */}
+                  <button
+                    type="button"
+                    onClick={handleCopyDispatchText}
+                    className="flex items-center space-x-1 px-2.5 py-1 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-md border border-black/[0.08] dark:border-white/[0.08] text-xs font-semibold cursor-pointer shadow-2xs"
+                    title="Copy formatted manifest for WhatsApp or SMS dispatch to driver"
+                  >
+                    {copiedSlip ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedSlip ? 'Copied!' : 'WhatsApp'}</span>
+                  </button>
+
+                  {/* Download Slip HTML */}
+                  <button
+                    type="button"
+                    onClick={handleDownloadDispatchHtml}
+                    className="flex items-center space-x-1 px-2.5 py-1 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-md border border-black/[0.08] dark:border-white/[0.08] text-xs font-semibold cursor-pointer shadow-2xs"
+                    title="Download offline printable HTML voucher"
+                  >
+                    <Download className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Download</span>
+                  </button>
+
+                  {/* Print Slip Action Button */}
+                  <button
+                    type="button"
+                    id="btn-print-dispatch-slip"
+                    onClick={handlePrintDispatchSlip}
+                    disabled={isPrintingSlip}
+                    className={`flex items-center space-x-1.5 px-3 py-1 rounded-md text-xs font-bold text-white shadow-2xs transition-all cursor-pointer ${
+                      printSuccess
+                        ? 'bg-emerald-600'
+                        : 'bg-blue-600 hover:bg-blue-700 active:bg-blue-800'
+                    }`}
+                  >
+                    {isPrintingSlip ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : printSuccess ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Printer className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isPrintingSlip ? 'Preparing...' : printSuccess ? 'Printed!' : 'Print Slip'}</span>
+                  </button>
+
+                  {/* Close Modal */}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDispatchForPrint(null)}
+                    className="p-1.5 rounded-md hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer ml-1"
+                    title="Close"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Scrollable Preview Viewport */}
+              <div className="flex-1 overflow-y-auto bg-slate-200/90 dark:bg-[#141414] p-3 sm:p-6 flex justify-center items-start">
+                {/* Dedicated Printable Slip Container */}
+                <div
+                  id="printable-dispatch-slip"
+                  className={`printable-area printable-dispatch-slip printable-receipt bg-white text-black p-5 sm:p-7 shadow-2xl rounded-sm border border-slate-300 font-mono text-xs leading-relaxed self-start space-y-4 mx-auto my-0 ${
+                    slipFormat === 'thermal80' ? 'max-w-[340px] text-[11px] format-thermal80' : 'max-w-[720px] text-xs format-a4'
+                  }`}
+                  style={{ color: '#000000', backgroundColor: '#ffffff' }}
                 >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>Print Slip</span>
-                </button>
-                <button
-                  onClick={() => setSelectedDispatchForPrint(null)}
-                  className="p-1.5 text-gray-400 hover:text-gray-700 rounded-lg"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+                  {/* Slip Header */}
+                  <div className="text-center border-b pb-3 border-black flex flex-col items-center">
+                    <AppLogo
+                      customLogoUrl={settings.customLogoUrl}
+                      className="w-12 h-12 mb-1.5"
+                      alt={settings.companyName || 'Apex Logistics'}
+                    />
+                    <h2 className="text-base sm:text-lg font-black uppercase tracking-wider text-black">
+                      {settings.companyName || 'APEX LOGISTICS & INVENTORY'}
+                    </h2>
+                    {settings.companyAddress && (
+                      <p className="text-[10px] text-black mt-0.5">{settings.companyAddress}</p>
+                    )}
+                    <div className="text-[10px] text-black flex flex-wrap justify-center gap-x-2">
+                      {settings.companyPhone && <span>Tel: {settings.companyPhone}</span>}
+                      {settings.taxId && <span>TIN: {settings.taxId}</span>}
+                    </div>
+                    <div className="inline-block mt-2 px-3 py-1 bg-gray-100 border border-black rounded text-xs font-bold uppercase text-black tracking-wide">
+                      {isActive
+                        ? 'OFFICIAL GATE PASS / OUTWARD LOADING SLIP'
+                        : 'SALES REP RETURN & SETTLEMENT VOUCHER'}
+                    </div>
+                  </div>
 
-            {/* Printable Slip Container */}
-            <div className="p-6 overflow-y-auto font-mono text-xs text-gray-900 space-y-4 print:p-0">
-              {/* Slip Header */}
-              <div className="text-center border-b pb-3 border-gray-200">
-                <h2 className="text-base font-bold uppercase tracking-wider">{settings.companyName || 'APEX LOGISTICS & INVENTORY'}</h2>
-                <p className="text-[10px] text-gray-600 mt-0.5">{settings.companyAddress || 'Plot 14, Commercial District, Lagos'}</p>
-                <p className="text-[10px] text-gray-600">Tel: {settings.companyPhone || '+234 800-000-0000'} • Tax ID: {settings.taxId || 'TIN-001'}</p>
-                <div className="inline-block mt-2 px-3 py-1 bg-gray-100 rounded text-xs font-bold uppercase">
-                  {selectedDispatchForPrint.status === 'active'
-                    ? 'OFFICIAL GATE PASS / OUTWARD LOADING SLIP'
-                    : 'SALES REP RETURN & SETTLEMENT VOUCHER'}
-                </div>
-              </div>
-
-              {/* Meta details */}
-              <div className="grid grid-cols-2 gap-2 text-[11px] border-b pb-3 border-gray-200">
-                <div>
-                  <span className="text-gray-500">Dispatch Ref:</span> <span className="font-bold">{selectedDispatchForPrint.dispatchNumber}</span>
-                </div>
-                <div>
-                  <span className="text-gray-500">Date:</span> {selectedDispatchForPrint.dateDispatched} {selectedDispatchForPrint.timeDispatched}
-                </div>
-                <div>
-                  <span className="text-gray-500">Sales Rep:</span> <span className="font-bold">{selectedDispatchForPrint.repName}</span>
-                </div>
-                <div>
-                  <span className="text-gray-500">Phone:</span> {selectedDispatchForPrint.repPhone || 'N/A'}
-                </div>
-                <div>
-                  <span className="text-gray-500">Vehicle / Route:</span> {selectedDispatchForPrint.vehicleOrRoute || 'Counter / Field'}
-                </div>
-                <div>
-                  <span className="text-gray-500">Status:</span>{' '}
-                  <span className="font-bold uppercase">
-                    {selectedDispatchForPrint.status === 'active' ? 'OUT ON FIELD' : 'SETTLED & CLOSED'}
-                  </span>
-                </div>
-              </div>
-
-              {/* Items Table */}
-              <div>
-                <table className="w-full text-left text-[11px]">
-                  <thead>
-                    <tr className="border-b border-gray-300 font-bold">
-                      <th className="py-1">Item</th>
-                      <th className="py-1 text-center">Qty Taken</th>
-                      <th className="py-1 text-center">Unit Price</th>
-                      <th className="py-1 text-right">Sum Taken</th>
-                      {selectedDispatchForPrint.status === 'reconciled' && (
-                        <>
-                          <th className="py-1 text-center text-rose-600">Unsold</th>
-                          <th className="py-1 text-center text-emerald-600">Sold</th>
-                          <th className="py-1 text-right text-emerald-600">Net Sold</th>
-                        </>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-200">
-                    {selectedDispatchForPrint.items.map((it, idx) => (
-                      <tr key={idx}>
-                        <td className="py-1.5 font-medium">
-                          {it.name}
-                          <span className="block text-[9px] text-gray-500">{it.sku}</span>
-                        </td>
-                        <td className="py-1.5 text-center font-bold">
-                          {it.quantityTaken} {it.unit}
-                        </td>
-                        <td className="py-1.5 text-center">{fmt(it.unitPrice)}</td>
-                        <td className="py-1.5 text-right font-bold">{fmt(it.totalValueTaken)}</td>
-                        {selectedDispatchForPrint.status === 'reconciled' && (
-                          <>
-                            <td className="py-1.5 text-center text-rose-600 font-bold">
-                              {it.quantityReturned || 0} {it.unit}
-                            </td>
-                            <td className="py-1.5 text-center text-emerald-600 font-bold">
-                              {it.quantitySold || 0} {it.unit}
-                            </td>
-                            <td className="py-1.5 text-right text-emerald-600 font-bold">
-                              {fmt(it.totalValueSold || 0)}
-                            </td>
-                          </>
+                  {/* Barcode & Reference Number */}
+                  <div className="text-center space-y-1 pt-1 pb-1">
+                    <div className="flex justify-center overflow-hidden">
+                      <svg className="h-8 w-44 max-w-full" viewBox={`0 0 ${barcodeBars.length * 2} 40`}>
+                        {barcodeBars.map((isBar, idx) =>
+                          isBar ? <rect key={idx} x={idx * 2} y="0" width="2" height="40" fill="black" /> : null
                         )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Financial Calculation Box */}
-              <div className="border-t border-b border-gray-300 py-2.5 space-y-1.5 text-[11px]">
-                <div className="flex justify-between">
-                  <span>Initial Total Sum Dispatched:</span>
-                  <span className="font-bold">{fmt(selectedDispatchForPrint.totalSumTaken)}</span>
-                </div>
-
-                {selectedDispatchForPrint.status === 'reconciled' && (
-                  <>
-                    <div className="flex justify-between text-rose-600">
-                      <span>Minus Unsold Returns (Restored to Stock):</span>
-                      <span className="font-bold">-{fmt(selectedDispatchForPrint.totalUnsoldReturnedValue)}</span>
+                      </svg>
                     </div>
+                    <div className="font-mono text-[10px] font-bold tracking-widest text-black">
+                      {selectedDispatchForPrint.dispatchNumber}
+                    </div>
+                  </div>
 
-                    <div className="flex justify-between text-emerald-700 font-bold text-xs pt-1 border-t border-gray-200">
-                      <span>Net Sales Amount Due:</span>
-                      <span>{fmt(selectedDispatchForPrint.netSalesDue)}</span>
+                  {/* Meta details grid */}
+                  <div className="grid grid-cols-2 gap-2 text-[11px] border-b pb-3 border-black">
+                    <div>
+                      <span className="font-semibold text-black">DISPATCH REF:</span>{' '}
+                      <strong className="text-black">{selectedDispatchForPrint.dispatchNumber}</strong>
                     </div>
-
-                    <div className="flex justify-between text-blue-700">
-                      <span>Cash Remitted:</span>
-                      <span>{fmt(selectedDispatchForPrint.amountRemittedCash)}</span>
+                    <div>
+                      <span className="font-semibold text-black">DATE &amp; TIME:</span>{' '}
+                      <span className="text-black">{selectedDispatchForPrint.dateDispatched} {selectedDispatchForPrint.timeDispatched}</span>
                     </div>
-                    <div className="flex justify-between text-blue-700">
-                      <span>Bank Transfer Remitted:</span>
-                      <span>{fmt(selectedDispatchForPrint.amountRemittedTransfer)}</span>
+                    <div>
+                      <span className="font-semibold text-black">SALES REP:</span>{' '}
+                      <strong className="text-black">{selectedDispatchForPrint.repName}</strong>
                     </div>
-                    {selectedDispatchForPrint.amountRemittedPOS > 0 && (
-                      <div className="flex justify-between text-blue-700">
-                        <span>POS Remitted:</span>
-                        <span>{fmt(selectedDispatchForPrint.amountRemittedPOS)}</span>
+                    <div>
+                      <span className="font-semibold text-black">PHONE:</span>{' '}
+                      <span className="text-black">{selectedDispatchForPrint.repPhone || 'N/A'}</span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-black">VAN / ROUTE:</span>{' '}
+                      <span className="text-black">{selectedDispatchForPrint.vehicleOrRoute || 'Counter / Field Dispatch'}</span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-black">STATUS:</span>{' '}
+                      <strong className="text-black uppercase">
+                        {isActive ? 'OUT ON FIELD (ACTIVE)' : 'SETTLED & RECONCILED'}
+                      </strong>
+                    </div>
+                    {selectedDispatchForPrint.dispatchedBy && (
+                      <div>
+                        <span className="font-semibold text-black">DISPATCHED BY:</span>{' '}
+                        <span className="text-black">{selectedDispatchForPrint.dispatchedBy}</span>
                       </div>
                     )}
-                    <div className="flex justify-between font-bold pt-1 border-t border-gray-200">
-                      <span>Total Amount Remitted:</span>
-                      <span>{fmt(selectedDispatchForPrint.totalAmountRemitted)}</span>
-                    </div>
-                    {selectedDispatchForPrint.shortageOrExcess !== 0 && (
-                      <div className="flex justify-between font-bold text-rose-600">
-                        <span>Shortage / Balance Owed:</span>
-                        <span>{fmt(selectedDispatchForPrint.shortageOrExcess)}</span>
+                    {!isActive && selectedDispatchForPrint.receivedAndAuditedBy && (
+                      <div>
+                        <span className="font-semibold text-black">AUDITED BY:</span>{' '}
+                        <span className="text-black">{selectedDispatchForPrint.receivedAndAuditedBy}</span>
                       </div>
                     )}
-                  </>
-                )}
-              </div>
+                  </div>
 
-              {/* Signatures */}
-              <div className="pt-6 grid grid-cols-2 gap-6 text-[10px] text-center">
-                <div>
-                  <div className="border-b border-gray-400 pb-8"></div>
-                  <p className="mt-1 font-bold">Sales Representative Signature</p>
-                  <p className="text-gray-500">({selectedDispatchForPrint.repName})</p>
-                </div>
-                <div>
-                  <div className="border-b border-gray-400 pb-8"></div>
-                  <p className="mt-1 font-bold">Store / Inventory Auditor</p>
-                  <p className="text-gray-500">
-                    ({selectedDispatchForPrint.receivedAndAuditedBy || selectedDispatchForPrint.dispatchedBy})
-                  </p>
-                </div>
-              </div>
+                  {/* Items Table */}
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead>
+                        <tr className="border-b-2 border-black font-bold uppercase text-black">
+                          <th className="py-1 pr-1">Item Description</th>
+                          <th className="py-1 px-1 text-center">Qty Taken</th>
+                          <th className="py-1 px-1 text-right">Unit Price</th>
+                          <th className="py-1 pl-1 text-right">Sum Taken</th>
+                          {!isActive && (
+                            <>
+                              <th className="py-1 px-1 text-center">Unsold</th>
+                              <th className="py-1 px-1 text-center">Sold</th>
+                              <th className="py-1 pl-1 text-right">Net Sold</th>
+                            </>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-black/30">
+                        {selectedDispatchForPrint.items.map((it, idx) => (
+                          <tr key={idx} className="text-black">
+                            <td className="py-1.5 pr-1 font-medium">
+                              <div>{it.name}</div>
+                              <div className="text-[9.5px] text-gray-700 font-mono">{it.sku}</div>
+                            </td>
+                            <td className="py-1.5 px-1 text-center font-bold">
+                              {it.quantityTaken} {it.unit}
+                            </td>
+                            <td className="py-1.5 px-1 text-right font-mono">
+                              {fmt(it.unitPrice)}
+                            </td>
+                            <td className="py-1.5 pl-1 text-right font-bold font-mono">
+                              {fmt(it.totalValueTaken)}
+                            </td>
+                            {!isActive && (
+                              <>
+                                <td className="py-1.5 px-1 text-center font-mono">
+                                  {it.quantityReturned || 0} {it.unit}
+                                </td>
+                                <td className="py-1.5 px-1 text-center font-bold font-mono">
+                                  {it.quantitySold || 0} {it.unit}
+                                </td>
+                                <td className="py-1.5 pl-1 text-right font-bold font-mono">
+                                  {fmt(it.totalValueSold || 0)}
+                                </td>
+                              </>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
 
-              <div className="text-center text-[9px] text-gray-500 pt-2">
-                Apex Dynamics Inventory Management System • Generated {new Date().toLocaleString()}
+                  {/* Financial Calculation Box */}
+                  <div className="border-t-2 border-b-2 border-black py-2.5 space-y-1 text-[11px] text-black">
+                    <div className="flex justify-between">
+                      <span className="font-semibold">Initial Total Sum Dispatched:</span>
+                      <strong className="font-mono text-sm">{fmt(selectedDispatchForPrint.totalSumTaken)}</strong>
+                    </div>
+
+                    {!isActive && (
+                      <>
+                        <div className="flex justify-between text-black">
+                          <span>Minus Unsold Returns (Restored to Stock):</span>
+                          <span className="font-bold font-mono">-{fmt(selectedDispatchForPrint.totalUnsoldReturnedValue)}</span>
+                        </div>
+
+                        <div className="flex justify-between font-black text-xs pt-1 border-t border-black">
+                          <span>NET SALES AMOUNT DUE:</span>
+                          <span className="font-mono text-sm">{fmt(selectedDispatchForPrint.netSalesDue)}</span>
+                        </div>
+
+                        <div className="flex justify-between pt-0.5">
+                          <span>Cash Remitted:</span>
+                          <span className="font-mono font-semibold">{fmt(selectedDispatchForPrint.amountRemittedCash)}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>Bank Transfer Remitted:</span>
+                          <span className="font-mono font-semibold">{fmt(selectedDispatchForPrint.amountRemittedTransfer)}</span>
+                        </div>
+                        {selectedDispatchForPrint.amountRemittedPOS > 0 && (
+                          <div className="flex justify-between">
+                            <span>POS Terminal Remitted:</span>
+                            <span className="font-mono font-semibold">{fmt(selectedDispatchForPrint.amountRemittedPOS)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between font-bold pt-1 border-t border-dashed border-black">
+                          <span>Total Money Remitted:</span>
+                          <span className="font-mono">{fmt(selectedDispatchForPrint.totalAmountRemitted)}</span>
+                        </div>
+                        {selectedDispatchForPrint.shortageOrExcess !== 0 ? (
+                          <div className="flex justify-between font-black">
+                            <span>{selectedDispatchForPrint.shortageOrExcess < 0 ? '⚠ SHORTAGE / BALANCE OWED:' : 'SURPLUS / EXCESS PAYMENT:'}</span>
+                            <span className="font-mono text-sm">
+                              {fmt(selectedDispatchForPrint.shortageOrExcess)}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="flex justify-between font-semibold">
+                            <span>Settlement Audit:</span>
+                            <span className="font-mono">Balanced (Zero Shortage)</span>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Notes & Memo */}
+                  {selectedDispatchForPrint.notes && (
+                    <div className="text-[10.5px] text-black pt-1">
+                      <strong>Remarks / Instructions:</strong> {selectedDispatchForPrint.notes}
+                    </div>
+                  )}
+
+                  {/* Signatures Block */}
+                  <div className="pt-6 grid grid-cols-2 gap-6 text-[10px] text-center text-black">
+                    <div>
+                      <div className="border-b-2 border-black pb-8"></div>
+                      <p className="mt-1 font-bold uppercase">Sales Representative</p>
+                      <p className="text-gray-700">({selectedDispatchForPrint.repName})</p>
+                    </div>
+                    <div>
+                      <div className="border-b-2 border-black pb-8"></div>
+                      <p className="mt-1 font-bold uppercase">Store / Inventory Auditor</p>
+                      <p className="text-gray-700">
+                        ({selectedDispatchForPrint.receivedAndAuditedBy || selectedDispatchForPrint.dispatchedBy || 'Auditor'})
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* System Footer Stamp */}
+                  <div className="text-center text-[9px] text-gray-700 pt-2 border-t border-dashed border-black">
+                    Validated &bull; Windows Inventory Management POS &bull; Generated {new Date().toLocaleString()}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* MODAL 4: DELETE DISPATCH CONFIRMATION MODAL                               */}

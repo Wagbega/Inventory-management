@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { PurchaseOrder, Supplier, InventoryItem, AppSettings, PurchaseOrderItem } from '../types';
 import { printElementById } from '../utils/print';
+import { getLocalTodayDateString, getLocalDateDaysFromToday } from '../utils/date';
 
 interface PurchaseOrdersViewProps {
   orders: PurchaseOrder[];
@@ -109,8 +110,8 @@ export const PurchaseOrdersView: React.FC<PurchaseOrdersViewProps> = ({
       supplierName: sup ? sup.name : 'Unknown Supplier',
       items: orderItems,
       status: 'ordered',
-      orderDate: new Date().toISOString().split('T')[0],
-      expectedDate: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+      orderDate: getLocalTodayDateString(),
+      expectedDate: getLocalDateDaysFromToday(5),
       totalAmount: total,
       notes: notes,
     };

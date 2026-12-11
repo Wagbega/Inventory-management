@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -66,6 +66,7 @@ function setupAutoUpdater(win) {
   if (!autoUpdater) return;
 
   try {
+    autoUpdater.logger = console;
     autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
 
@@ -74,12 +75,15 @@ function setupAutoUpdater(win) {
       if (win && !win.isDestroyed()) {
         win.webContents.send('updater:status', {
           status: 'checking',
-          message: 'Checking GitHub Releases for new version...',
+          message: 'Checking GitHub Releases for updates...',
         });
       }
     });
 
+    let lastTargetVersion = null;
+
     autoUpdater.on('update-available', (info) => {
+      lastTargetVersion = info.version;
       console.log('[AutoUpdater] Update available on GitHub Releases:', info.version);
       if (win && !win.isDestroyed()) {
         win.webContents.send('updater:status', {
@@ -104,11 +108,20 @@ function setupAutoUpdater(win) {
     });
 
     autoUpdater.on('error', (err) => {
-      console.warn('[AutoUpdater] Error checking update:', err ? err.message : err);
+      const errMsg = err ? (err.message || String(err)) : 'Unknown error';
+      console.warn('[AutoUpdater] Error checking/downloading update:', errMsg);
+      const is404 = errMsg.includes('404');
+      const friendlyMessage = is404
+        ? `HTTP 404: The installer file requested in latest.yml was not found on GitHub Releases. Please ensure the uploaded .exe asset name on GitHub exactly matches latest.yml.`
+        : errMsg;
+
       if (win && !win.isDestroyed()) {
         win.webContents.send('updater:status', {
           status: 'error',
-          message: err ? err.message : 'Error connecting to GitHub Releases.',
+          is404,
+          targetVersion: lastTargetVersion,
+          message: friendlyMessage,
+          rawError: errMsg,
         });
       }
     });
@@ -129,7 +142,7 @@ function setupAutoUpdater(win) {
     });
 
     autoUpdater.on('update-downloaded', (info) => {
-      console.log('[AutoUpdater] Update downloaded from GitHub:', info.version);
+      console.log('[AutoUpdater] Update downloaded from GitHub Releases:', info.version);
       if (win && !win.isDestroyed()) {
         win.webContents.send('updater:status', {
           status: 'downloaded',
@@ -190,6 +203,14 @@ ipcMain.handle('app:check-for-updates', async () => {
 ipcMain.handle('app:restart-and-install', () => {
   if (autoUpdater) {
     autoUpdater.quitAndInstall(false, true);
+    return true;
+  }
+  return false;
+});
+
+ipcMain.handle('app:open-external-url', (_event, url) => {
+  if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
+    shell.openExternal(url);
     return true;
   }
   return false;

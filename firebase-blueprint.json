@@ -35,7 +35,11 @@
         },
         "retailPrice": {
           "type": "number",
-          "description": "Whole Sale selling price"
+          "description": "Retail counter selling price"
+        },
+        "wholesalePrice": {
+          "type": "number",
+          "description": "Wholesale bulk trade selling price"
         },
         "hasPromo": {
           "type": "boolean",
@@ -76,6 +80,10 @@
         "updatedAt": {
           "type": "string",
           "description": "ISO timestamp of last update"
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Originating device ID of the record (Master DEV-0B4CAC)"
         }
       },
       "required": [
@@ -412,6 +420,14 @@
         "lastActive": {
           "type": "string",
           "description": "ISO timestamp of most recent heartbeat"
+        },
+        "isMaster": {
+          "type": "boolean",
+          "description": "Whether this device is the designated Master Controller (DEV-0B4CAC)"
+        },
+        "syncRole": {
+          "type": "string",
+          "description": "Sync role: 'master' (Publisher) or 'replica' (Subscriber)"
         }
       },
       "required": [
@@ -424,6 +440,93 @@
         "status",
         "lastActive"
       ]
+    },
+    "CrateReturn": {
+      "title": "CrateReturn",
+      "description": "Tracks empty bottle and crate returns batch intake with brand, quantity, unit price, date, and receiver metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique return ID" },
+        "brand": { "type": "string", "description": "Beverage brand or brewery name" },
+        "quantity": { "type": "number", "description": "Number of crates returned (brought in)" },
+        "cratesTakenOut": { "type": "number", "description": "Number of crates taken out / issued" },
+        "unitPrice": { "type": "number", "description": "Empty crate unit asset price for this brand" },
+        "totalValue": { "type": "number", "description": "Calculated net asset value of the crate batch" },
+        "date": { "type": "string", "description": "Date of return (YYYY-MM-DD)" },
+        "customerOrRepName": { "type": "string", "description": "Customer or sales representative who brought the crates" },
+        "bottlesPerCrate": { "type": "number", "description": "Bottles per crate standard (e.g. 24 or 12)" },
+        "notes": { "type": "string", "description": "Condition or inspection remarks" },
+        "recordedBy": { "type": "string", "description": "Operator who recorded the return" },
+        "createdAt": { "type": "string", "description": "Timestamp when recorded" }
+      },
+      "required": ["id", "brand", "quantity", "date"]
+    },
+    "ReceiptData": {
+      "title": "ReceiptData",
+      "description": "POS sale, inbound, or dispatch receipt synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "receiptNumber": { "type": "string" },
+        "date": { "type": "string" },
+        "type": { "type": "string" },
+        "operator": { "type": "string" },
+        "paymentMethod": { "type": "string" },
+        "grandTotal": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "balanceDue": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "receiptNumber", "date", "type", "paymentMethod", "grandTotal", "amountPaid"]
+    },
+    "PurchaseOrder": {
+      "title": "PurchaseOrder",
+      "description": "Supplier purchase order synced across admin and receiving devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "poNumber": { "type": "string" },
+        "supplierId": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "status": { "type": "string" },
+        "orderDate": { "type": "string" },
+        "receivedDate": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "poNumber", "supplierId", "supplierName", "status", "orderDate", "totalAmount"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Vendor/supplier directory record synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "contactPerson": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "leadTimeDays": { "type": "number" },
+        "address": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "name", "contactPerson", "email", "phone", "leadTimeDays"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Synchronized store branding, currency, VAT, crate asset pricing, and inventory threshold settings.",
+      "type": "object",
+      "properties": {
+        "companyName": { "type": "string" },
+        "warehouseName": { "type": "string" },
+        "currency": { "type": "string" },
+        "currencySymbol": { "type": "string" },
+        "lowStockThresholdGlobal": { "type": "number" },
+        "defaultVatRate": { "type": "number" },
+        "crateUnitPrices": { "type": "object", "description": "Per-brand empty crate unit asset prices" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["companyName", "warehouseName", "currency", "currencySymbol", "lowStockThresholdGlobal"]
     }
   },
   "firestore": {
@@ -434,6 +537,18 @@
     "/stock_movements/{movementId}": {
       "schema": "StockMovement",
       "description": "Audit trail log of all inventory changes and intakes."
+    },
+    "/receipts/{receiptId}": {
+      "schema": "ReceiptData",
+      "description": "POS sale and movement receipts synchronized across all devices."
+    },
+    "/purchase_orders/{poId}": {
+      "schema": "PurchaseOrder",
+      "description": "Purchase orders synchronized across all devices."
+    },
+    "/suppliers/{supplierId}": {
+      "schema": "Supplier",
+      "description": "Supplier records synchronized across all devices."
     },
     "/expenses/{expenseId}": {
       "schema": "DailyExpense",
@@ -446,6 +561,10 @@
     "/sales_rep_dispatches/{dispatchId}": {
       "schema": "SalesRepDispatch",
       "description": "Field sales rep dispatch and return reconciliation records."
+    },
+    "/crate_returns/{returnId}": {
+      "schema": "CrateReturn",
+      "description": "Logged batches of empty bottle and crate returns."
     },
     "/users/{userId}": {
       "schema": "AppUser",
@@ -461,7 +580,7 @@
     },
     "/app_config/{configId}": {
       "schema": "DevSecurityConfig",
-      "description": "Cloud-stored Dev security password configuration."
+      "description": "Cloud-stored Dev security password and synchronized store settings."
     },
     "/active_devices/{deviceId}": {
       "schema": "ActiveDeviceSession",

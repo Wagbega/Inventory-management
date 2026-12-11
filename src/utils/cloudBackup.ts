@@ -11,6 +11,7 @@ import {
   AppSettings,
   UserRole,
 } from '../types';
+import { getSyncedNowIso } from '../services/firebaseSync';
 
 export const defaultCloudSchedule: CloudBackupSchedule = {
   enabled: true,
@@ -98,7 +99,7 @@ export function createCloudSnapshotPayload(
   },
   notes?: string
 ): CloudBackupSnapshot {
-  const timestamp = new Date().toISOString();
+  const timestamp = getSyncedNowIso();
   const payloadData = {
     items: data.items,
     movements: data.movements,

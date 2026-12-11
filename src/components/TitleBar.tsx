@@ -18,9 +18,13 @@ import {
   LogOut,
   KeyRound,
   X,
+  Cloud,
+  Crown,
+  Laptop,
 } from 'lucide-react';
 import { AppSettings, AppUser } from '../types';
 import { AppLogo } from './AppLogo';
+import { getOrCreateLocalDeviceId, isMasterDevice, MASTER_DEVICE_ID } from '../services/firebaseSync';
 
 interface TitleBarProps {
   settings: AppSettings;
@@ -37,6 +41,11 @@ interface TitleBarProps {
   onOpenScanner: () => void;
   onOpenPOSRegister?: () => void;
   onRefreshData?: () => void;
+  isSyncingCloud?: boolean;
+  pendingOutboxCount?: number;
+  isOnline?: boolean;
+  lastSyncTime?: string;
+  syncToast?: string | null;
   onToggleMobileMenu?: () => void;
   isMobileMenuOpen?: boolean;
 }
@@ -55,6 +64,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onOpenScanner,
   onOpenPOSRegister,
   onRefreshData,
+  isSyncingCloud = false,
+  pendingOutboxCount = 0,
+  isOnline = true,
+  lastSyncTime,
+  syncToast,
   onToggleMobileMenu,
   isMobileMenuOpen,
 }) => {
@@ -74,6 +88,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   const showWindowToast = (msg: string) => {
     setWindowMessage(msg);
     setTimeout(() => setWindowMessage(null), 2500);
+  };
+
+  const getRelativeSyncTime = () => {
+    if (!lastSyncTime) return 'Live';
+    const elapsedSec = Math.floor((Date.now() - new Date(lastSyncTime).getTime()) / 1000);
+    if (isNaN(elapsedSec) || elapsedSec < 15) return 'Just now';
+    if (elapsedSec < 60) return `${elapsedSec}s ago`;
+    const elapsedMin = Math.floor(elapsedSec / 60);
+    if (elapsedMin < 60) return `${elapsedMin}m ago`;
+    return `${Math.floor(elapsedMin / 60)}h ago`;
   };
 
   return (
@@ -195,17 +219,113 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </div>
         )}
 
-        {/* Refresh button */}
+        {/* Persistent Cloud Sync & Offline Outbox Button */}
         {onRefreshData && (
           <button
             id="titlebar-btn-refresh"
             onClick={onRefreshData}
-            title="Refresh Inventory"
-            className="p-1.5 rounded hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-slate-600 dark:text-slate-400 active:scale-95 transition-transform"
+            disabled={isSyncingCloud}
+            title={
+              !isOnline
+                ? pendingOutboxCount > 0
+                  ? `Offline Mode: ${pendingOutboxCount} update(s) safely queued locally • Will auto-sync when online`
+                  : 'Offline Mode: Local persistent cache active • Click to retry connection'
+                : pendingOutboxCount > 0
+                ? `${pendingOutboxCount} queued offline write(s) ready to sync • Click to flush outbox now`
+                : lastSyncTime
+                ? `Cloud Live & Persistent Cache Active (Last synced ${getRelativeSyncTime()}) • Click to sync now`
+                : 'Cloud Live & Persistent Cache Active • Click to sync now'
+            }
+            className={`flex items-center space-x-1.5 px-2 py-1 rounded hover:bg-black/[0.06] dark:hover:bg-white/[0.08] text-slate-600 dark:text-slate-400 active:scale-95 transition-all cursor-pointer ${
+              isSyncingCloud
+                ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                : !isOnline || pendingOutboxCount > 0
+                ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                : ''
+            }`}
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw
+              className={`w-3.5 h-3.5 transition-transform ${
+                isSyncingCloud ? 'animate-spin text-blue-600 dark:text-blue-400' : ''
+              }`}
+            />
+            <span className="hidden xl:inline text-[10.5px] font-medium">
+              {isSyncingCloud
+                ? 'Syncing...'
+                : !isOnline
+                ? pendingOutboxCount > 0
+                  ? `Offline (${pendingOutboxCount})`
+                  : 'Offline'
+                : pendingOutboxCount > 0
+                ? `${pendingOutboxCount} Pending`
+                : getRelativeSyncTime()}
+            </span>
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                isSyncingCloud
+                  ? 'bg-blue-500 animate-ping'
+                  : !isOnline || pendingOutboxCount > 0
+                  ? 'bg-amber-500 animate-pulse'
+                  : 'bg-emerald-500'
+              }`}
+              title={
+                !isOnline
+                  ? 'Offline — Local persistent cache active'
+                  : pendingOutboxCount > 0
+                  ? `${pendingOutboxCount} offline change(s) queued`
+                  : 'Persistent Offline Cache & Live Sync Active'
+              }
+            />
           </button>
         )}
+
+        {/* Workstation & Multi-Device Role Pill */}
+        {(() => {
+          const localDevId = getOrCreateLocalDeviceId();
+          const isMaster = isMasterDevice();
+          const isRoleAdmin = currentUser?.role === 'admin';
+          const isSupervisor = currentUser?.role === 'supervisor';
+
+          const badgeClass = isRoleAdmin
+            ? isMaster
+              ? 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/30'
+              : 'bg-purple-500/10 text-purple-800 dark:text-purple-300 border-purple-500/30'
+            : 'bg-slate-500/10 text-slate-700 dark:text-slate-300 border-slate-500/20';
+
+          const badgeTitle = isRoleAdmin
+            ? isMaster
+              ? `Main Master Admin Station (${MASTER_DEVICE_ID}) — Full Admin & Real-Time Cloud Sync Active`
+              : `Remote Admin Session (${localDevId}) — Full Multi-Device Admin & Real-Time Cloud Sync Active`
+            : `Connected Workstation (${localDevId}) — Real-Time Cloud Sync Active`;
+
+          const badgeLabel = isRoleAdmin
+            ? isMaster
+              ? `Master Admin (${MASTER_DEVICE_ID})`
+              : `Remote Admin (${localDevId})`
+            : isSupervisor
+            ? `Supervisor (${localDevId})`
+            : `Sales Station (${localDevId})`;
+
+          return (
+            <div
+              className={`hidden lg:flex items-center space-x-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold select-none ${badgeClass}`}
+              title={badgeTitle}
+            >
+              {isRoleAdmin ? (
+                <Crown
+                  className={`w-3 h-3 shrink-0 ${
+                    isMaster
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-purple-600 dark:text-purple-400'
+                  }`}
+                />
+              ) : (
+                <Laptop className="w-3 h-3 text-slate-500 dark:text-slate-400 shrink-0" />
+              )}
+              <span>{badgeLabel}</span>
+            </div>
+          );
+        })()}
 
         {/* POS Register Quick Launcher */}
         {onOpenPOSRegister && (
@@ -283,6 +403,14 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       {windowMessage && (
         <div className="absolute bottom--8 right-4 bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 px-3 py-1.5 rounded shadow-lg text-[11px] font-medium z-50 animate-fade-in">
           {windowMessage}
+        </div>
+      )}
+
+      {/* Firebase cloud sync notification banner */}
+      {syncToast && (
+        <div className="absolute top-11 right-16 bg-slate-900/95 dark:bg-slate-800/95 text-white border border-white/10 dark:border-white/10 shadow-2xl px-3 py-1.5 rounded-lg text-[11px] font-medium z-50 animate-fade-in flex items-center space-x-2 backdrop-blur-md">
+          <Cloud className="w-3.5 h-3.5 text-blue-400 shrink-0 animate-pulse" />
+          <span>{syncToast}</span>
         </div>
       )}
     </header>

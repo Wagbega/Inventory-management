@@ -44,8 +44,13 @@
   -webkit-backdrop-filter: blur(30px) saturate(150%);
 }
 
-/* Print stylesheets for barcode labels, thermal receipts & invoices */
+/* Print stylesheets for barcode labels, thermal receipts, gate passes & invoices */
 @media print {
+  @page {
+    margin: 4mm 2mm;
+    size: auto;
+  }
+
   html, body {
     margin: 0 !important;
     padding: 0 !important;
@@ -53,50 +58,42 @@
     color: #000000 !important;
     overflow: visible !important;
     height: auto !important;
-  }
-  
-  body * {
-    visibility: hidden;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
-  .printable-area, .printable-area *,
-  .printable-receipt, .printable-receipt *,
-  #printable-receipt-container, #printable-receipt-container * {
-    visibility: visible !important;
-  }
-
-  .printable-area {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
-    margin: 0;
-    padding: 10mm;
-    background: white !important;
-    color: black !important;
-  }
-
-  .printable-receipt,
-  #printable-receipt-container {
-    position: absolute;
-    left: 0;
-    top: 0;
+  /* When printing from modal, neutralize fixed modal positioning and overflow clipping */
+  [data-print-modal="true"],
+  div[data-print-modal="true"] {
+    position: static !important;
+    inset: auto !important;
     width: 100% !important;
-    max-width: 80mm !important;
-    margin: 0 auto !important;
-    padding: 2mm 3mm !important;
-    background: white !important;
-    color: black !important;
-    font-size: 11px !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
     box-shadow: none !important;
-    border: none !important;
   }
 
-  .printable-receipt.receipt-format-a4,
-  #printable-receipt-container.receipt-format-a4 {
-    max-width: 100% !important;
-    padding: 8mm !important;
-    font-size: 12px !important;
+  [data-print-modal="true"] > div {
+    max-height: none !important;
+    height: auto !important;
+    overflow: visible !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+  }
+
+  [data-print-modal="true"] .overflow-y-auto {
+    overflow: visible !important;
+    height: auto !important;
+    max-height: none !important;
+    background: #ffffff !important;
+    padding: 0 !important;
   }
 
   .no-print,
@@ -105,9 +102,52 @@
     visibility: hidden !important;
   }
 
-  @page {
-    margin: 2mm;
-    size: auto;
+  /* Printable containers take the full page area cleanly */
+  .printable-area,
+  .printable-receipt,
+  #printable-receipt-container,
+  #printable-dispatch-slip,
+  .printable-dispatch-slip {
+    display: block !important;
+    visibility: visible !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+    padding: 4mm !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    border: none !important;
+    overflow: visible !important;
+  }
+
+  /* Thermal roll formatting */
+  .printable-receipt:not(.receipt-format-a4),
+  #printable-receipt-container:not(.receipt-format-a4),
+  .printable-dispatch-slip.format-thermal80,
+  #printable-dispatch-slip.format-thermal80 {
+    max-width: 76mm !important;
+    padding: 2mm 1mm !important;
+    font-size: 11px !important;
+  }
+
+  /* A4 document formatting */
+  .receipt-format-a4,
+  #printable-receipt-container.receipt-format-a4,
+  .format-a4,
+  #printable-dispatch-slip.format-a4 {
+    max-width: 100% !important;
+    padding: 6mm !important;
+    font-size: 12px !important;
+  }
+
+  .printable-area *,
+  .printable-receipt *,
+  #printable-receipt-container *,
+  #printable-dispatch-slip *,
+  .printable-dispatch-slip * {
+    visibility: visible !important;
+    color: #000000 !important;
   }
 }
 

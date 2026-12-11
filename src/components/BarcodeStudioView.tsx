@@ -222,7 +222,7 @@ export const BarcodeStudioView: React.FC<BarcodeStudioViewProps> = ({
             </div>
 
             <div className="font-bold text-sm text-center text-slate-900 line-clamp-1 w-full">
-              {currentItem?.name || 'Sample Product Name'}
+              {currentItem?.name || 'Product Name'}
             </div>
 
             {/* Vector Rendered Barcode or QR */}

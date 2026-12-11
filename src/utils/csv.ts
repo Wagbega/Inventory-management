@@ -1,4 +1,6 @@
 import { InventoryItem, StockMovement, ReceiptData, Supplier, PurchaseOrder } from '../types';
+import { getLocalTodayDateString } from './date';
+import { getSyncedNowIso } from '../services/firebaseSync';
 
 export function convertItemsToCSV(items: InventoryItem[]): string {
   const headers = [
@@ -10,6 +12,7 @@ export function convertItemsToCSV(items: InventoryItem[]): string {
     'Min Stock Alert',
     'Ex Brew Price',
     'Whole Sale Price',
+    'Retail Price',
     'Has Promo',
     'Promo Price',
     'Promo Start Date',
@@ -33,6 +36,7 @@ export function convertItemsToCSV(items: InventoryItem[]): string {
       `"${item.unit}"`,
       item.minQuantity,
       item.unitCost.toFixed(2),
+      (item.wholesalePrice ?? item.retailPrice).toFixed(2),
       item.retailPrice.toFixed(2),
       item.hasPromo ? 'Yes' : 'No',
       item.promoPrice !== undefined ? item.promoPrice.toFixed(2) : '',
@@ -156,7 +160,7 @@ export function exportAllDataCSVBundle(
   suppliers: Supplier[],
   orders: PurchaseOrder[]
 ) {
-  const dateStr = new Date().toISOString().split('T')[0];
+  const dateStr = getLocalTodayDateString();
   exportInventoryToCSV(items, `inventory-catalog-${dateStr}.csv`);
   setTimeout(() => exportStockMovementsToCSV(movements, `stock-ledger-${dateStr}.csv`), 300);
   setTimeout(() => exportReceiptsToCSV(receipts, `sales-receipts-${dateStr}.csv`), 600);
@@ -221,9 +225,9 @@ export function parseCSVToItems(csvText: string): Partial<InventoryItem>[] {
       retailPrice: 0,
       unit: 'pcs',
       location: 'Main Aisle',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      lastRestocked: new Date().toISOString().split('T')[0],
+      createdAt: getSyncedNowIso(),
+      updatedAt: getSyncedNowIso(),
+      lastRestocked: getLocalTodayDateString(),
     };
 
     headers.forEach((h, idx) => {
@@ -246,7 +250,9 @@ export function parseCSVToItems(csvText: string): Partial<InventoryItem>[] {
         item.promoStartDate = val;
       } else if (h.includes('promoend')) {
         item.promoEndDate = val;
-      } else if (h.includes('wholesale') || h.includes('price') || h.includes('retail') || h.includes('sell')) {
+      } else if (h.includes('wholesale')) {
+        item.wholesalePrice = Number(val.replace(/[^0-9.]/g, '')) || 0;
+      } else if (h.includes('retail') || h.includes('price') || h.includes('sell')) {
         item.retailPrice = Number(val.replace(/[^0-9.]/g, '')) || 0;
       } else if (h.includes('location') || h.includes('bin') || h.includes('shelf')) item.location = val || item.location;
       else if (h.includes('unit')) item.unit = val || 'pcs';

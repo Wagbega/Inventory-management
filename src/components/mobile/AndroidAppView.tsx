@@ -34,6 +34,7 @@ import {
   saveItemToFirestore,
   testFirestoreConnection,
   getFirebaseConfig,
+  getSyncedNowIso,
 } from '../../services/firebaseSync';
 import { sound } from '../../utils/audio';
 import { getItemPricing } from '../../utils/pricing';
@@ -45,6 +46,11 @@ interface AndroidAppViewProps {
   onUpdateItem: (item: InventoryItem) => void;
   onDeleteItem?: (id: string) => void;
   onSwitchToDesktop: () => void;
+  lastSyncTime?: string;
+  isSyncingCloud?: boolean;
+  pendingOutboxCount?: number;
+  isOnline?: boolean;
+  onSyncNow?: () => Promise<void> | void;
 }
 
 export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
@@ -54,6 +60,11 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
   onUpdateItem,
   onDeleteItem,
   onSwitchToDesktop,
+  lastSyncTime,
+  isSyncingCloud = false,
+  pendingOutboxCount = 0,
+  isOnline = true,
+  onSyncNow,
 }) => {
   const [activeTab, setActiveTab] = useState<'catalog' | 'intake' | 'scanner' | 'audit' | 'sync'>('catalog');
   const [currentTime, setCurrentTime] = useState<string>('');
@@ -62,6 +73,12 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
   const [isCloudConnected, setIsCloudConnected] = useState<boolean>(true);
   const [isCheckingCloud, setIsCheckingCloud] = useState<boolean>(false);
   const [cloudStatusMsg, setCloudStatusMsg] = useState<string>('Connected to Cloud');
+  const [mobileToast, setMobileToast] = useState<string | null>(null);
+
+  const showMobileToast = (msg: string) => {
+    setMobileToast(msg);
+    setTimeout(() => setMobileToast(null), 3500);
+  };
 
   // Intake Form State
   const [intakeName, setIntakeName] = useState('');
@@ -70,6 +87,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
   const [intakeQty, setIntakeQty] = useState(10);
   const [intakeMinQty, setIntakeMinQty] = useState(5);
   const [intakeCost, setIntakeCost] = useState(12.5);
+  const [intakeWholesale, setIntakeWholesale] = useState(20.0);
   const [intakeRetail, setIntakeRetail] = useState(25.0);
   const [intakeHasPromo, setIntakeHasPromo] = useState(false);
   const [intakePromoPrice, setIntakePromoPrice] = useState<string>('');
@@ -137,9 +155,20 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
 
   const verifyCloud = async () => {
     setIsCheckingCloud(true);
+    if (onSyncNow) {
+      try {
+        await onSyncNow();
+      } catch {}
+    }
     const res = await testFirestoreConnection();
-    setIsCloudConnected(res.success);
-    setCloudStatusMsg(res.success ? 'Firebase Firestore Live' : 'Offline / Reconnecting');
+    setIsCloudConnected(res.success && isOnline);
+    setCloudStatusMsg(
+      res.success && isOnline
+        ? 'Firebase Firestore Live'
+        : pendingOutboxCount > 0
+        ? `Offline (${pendingOutboxCount} queued)`
+        : 'Offline / Local Cache Active'
+    );
     setIsCheckingCloud(false);
   };
 
@@ -211,7 +240,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
     const updated: InventoryItem = {
       ...item,
       quantity: newQty,
-      updatedAt: new Date().toISOString(),
+      updatedAt: getSyncedNowIso(),
     };
     onUpdateItem(updated);
     sound.playClick();
@@ -231,7 +260,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
     }
 
     setIsIntakeSubmitting(true);
-    const now = new Date().toISOString();
+    const now = getSyncedNowIso();
     const id = 'item_' + Math.random().toString(36).substring(2, 9);
     const sku = intakeSku.trim() || `SKU-${Math.floor(1000 + Math.random() * 9000)}`;
 
@@ -245,6 +274,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
       quantity: Number(intakeQty) || 0,
       minQuantity: Number(intakeMinQty) || 5,
       unitCost: Number(intakeCost) || 0,
+      wholesalePrice: Number(intakeWholesale) || Number(intakeRetail) || 0,
       retailPrice: Number(intakeRetail) || 0,
       hasPromo: enablePromo,
       promoPrice: enablePromo ? Number(intakePromoPrice) : undefined,
@@ -276,7 +306,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
       setTimeout(() => setIntakeSuccessToast(null), 3500);
       setActiveTab('catalog');
     } catch (err: any) {
-      alert(`Failed to save to cloud: ${err?.message || 'Network error'}`);
+      showMobileToast(`Failed to save to cloud: ${err?.message || 'Network error'}`);
     } finally {
       setIsIntakeSubmitting(false);
     }
@@ -292,9 +322,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
       }
       setDeferredPrompt(null);
     } else {
-      alert(
-        'To install on Android:\n1. Tap the three dots (⋮) in Chrome\n2. Tap "Install app" or "Add to Home Screen"'
-      );
+      showMobileToast('To install: Tap ⋮ menu in Chrome, then select "Install app"');
     }
   };
 
@@ -312,6 +340,14 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
 
   return (
     <div className="flex flex-col h-screen w-full max-w-md mx-auto bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-2xl relative select-none font-sans overflow-hidden border-x border-black/10 dark:border-white/10">
+      {/* Mobile Toast Notification */}
+      {mobileToast && (
+        <div className="absolute top-9 left-4 right-4 z-50 bg-slate-900/95 text-white dark:bg-white/95 dark:text-slate-900 px-3.5 py-2 rounded-xl text-xs font-medium shadow-2xl flex items-center justify-between animate-fade-in border border-white/10 dark:border-black/10 backdrop-blur-md">
+          <span className="truncate">{mobileToast}</span>
+          <button onClick={() => setMobileToast(null)} className="text-slate-400 hover:text-white dark:hover:text-black text-xs ml-2 cursor-pointer">✕</button>
+        </div>
+      )}
+
       {/* 1. ANDROID STATUS BAR */}
       <div className="h-7 px-4 bg-slate-900 text-white flex items-center justify-between text-[11px] font-medium shrink-0 tracking-wider">
         <span className="font-bold">{currentTime || '09:41'}</span>
@@ -354,11 +390,16 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
         <div className="flex items-center space-x-1.5">
           <button
             onClick={verifyCloud}
-            disabled={isCheckingCloud}
-            title="Refresh Cloud Sync"
-            className="p-1.5 rounded-full hover:bg-white/15 active:bg-white/25 text-white transition-colors cursor-pointer"
+            disabled={isCheckingCloud || isSyncingCloud}
+            title={pendingOutboxCount > 0 ? `Sync Outbox (${pendingOutboxCount} pending)` : 'Refresh Cloud Sync'}
+            className="p-1.5 rounded-full hover:bg-white/15 active:bg-white/25 text-white transition-colors cursor-pointer relative"
           >
-            <RefreshCw className={`w-4 h-4 ${isCheckingCloud ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${isCheckingCloud || isSyncingCloud ? 'animate-spin' : ''}`} />
+            {pendingOutboxCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 px-1 min-w-[14px] h-[14px] rounded-full bg-amber-400 text-slate-900 text-[9px] font-bold flex items-center justify-center">
+                {pendingOutboxCount}
+              </span>
+            )}
           </button>
 
           <button
@@ -636,17 +677,33 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
                     type="text"
                     value={intakeUnit}
                     onChange={(e) => setIntakeUnit(e.target.value)}
-                    placeholder="pcs"
+                    placeholder="crate"
                     className="w-full px-2 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-slate-900 text-xs text-center focus:ring-2 focus:ring-blue-500 outline-none"
                   />
+                  <div className="flex flex-wrap gap-1 mt-1">
+                    {['crate', 'half crate', 'pack', 'half pack', 'carton', 'half carton'].map((u) => (
+                      <button
+                        key={u}
+                        type="button"
+                        onClick={() => setIntakeUnit(u)}
+                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono border ${
+                          intakeUnit === u
+                            ? 'bg-blue-600 text-white border-blue-600 font-bold'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-black/5 dark:border-white/5'
+                        }`}
+                      >
+                        {u}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
-              {/* Ex Brew Price & Whole Sale Price */}
-              <div className="grid grid-cols-2 gap-2.5">
+              {/* Ex Brew Cost, Whole Sale Price & Retail Price */}
+              <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Ex Brew Price ({settings.currencySymbol})
+                  <label className="block text-[10px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Ex Brew ({settings.currencySymbol})
                   </label>
                   <input
                     type="number"
@@ -654,12 +711,25 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
                     min="0"
                     value={intakeCost}
                     onChange={(e) => setIntakeCost(Number(e.target.value))}
-                    className="w-full px-2.5 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-slate-900 text-xs font-mono focus:ring-2 focus:ring-blue-500 outline-none"
+                    className="w-full px-2 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-slate-900 text-xs font-mono focus:ring-2 focus:ring-blue-500 outline-none"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Whole Sale Price ({settings.currencySymbol})
+                  <label className="block text-[10px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Whole Sale ({settings.currencySymbol})
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={intakeWholesale}
+                    onChange={(e) => setIntakeWholesale(Number(e.target.value))}
+                    className="w-full px-2 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-slate-900 text-xs font-mono focus:ring-2 focus:ring-blue-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-blue-600 dark:text-blue-400 mb-1">
+                    Retail ({settings.currencySymbol})
                   </label>
                   <input
                     type="number"
@@ -667,7 +737,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
                     min="0"
                     value={intakeRetail}
                     onChange={(e) => setIntakeRetail(Number(e.target.value))}
-                    className="w-full px-2.5 py-2 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-slate-900 text-xs font-mono focus:ring-2 focus:ring-blue-500 outline-none"
+                    className="w-full px-2 py-2 rounded-xl border border-blue-400 dark:border-blue-500 bg-white dark:bg-slate-900 text-xs font-mono font-bold text-blue-600 dark:text-blue-400 focus:ring-2 focus:ring-blue-500 outline-none"
                   />
                 </div>
               </div>
@@ -1024,7 +1094,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
                               const updated: InventoryItem = {
                                 ...item,
                                 quantity: counted,
-                                updatedAt: new Date().toISOString(),
+                                updatedAt: getSyncedNowIso(),
                               };
                               onUpdateItem(updated);
                               await saveItemToFirestore(updated);
@@ -1062,17 +1132,40 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
             <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-black/5 dark:border-white/5 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                  Firebase Database
+                  Firebase Database & Cache
                 </span>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 text-[10px] font-bold">
-                  {isCloudConnected ? 'Connected (Free Tier)' : 'Offline'}
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                    isOnline && isCloudConnected
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                  }`}
+                >
+                  {isOnline && isCloudConnected ? 'Connected (Persistent Cache)' : 'Offline (Cache Active)'}
                 </span>
               </div>
               <div className="text-[11px] font-mono text-slate-500 space-y-1">
                 <p>Project: {firebaseConfig.projectId}</p>
                 <p>Database: {firebaseConfig.firestoreDatabaseId || '(default)'}</p>
                 <p>Total Items: {items.length}</p>
+                <p>
+                  Offline Outbox:{' '}
+                  <span className={pendingOutboxCount > 0 ? 'text-amber-600 dark:text-amber-400 font-bold' : 'text-emerald-600 dark:text-emerald-400 font-bold'}>
+                    {pendingOutboxCount > 0 ? `${pendingOutboxCount} pending upload(s)` : '0 pending (Synced)'}
+                  </span>
+                </p>
+                {lastSyncTime && (
+                  <p>Last Synced: {new Date(lastSyncTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</p>
+                )}
               </div>
+              <button
+                onClick={verifyCloud}
+                disabled={isCheckingCloud || isSyncingCloud}
+                className="w-full py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold cursor-pointer flex items-center justify-center space-x-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingCloud || isSyncingCloud ? 'animate-spin' : ''}`} />
+                <span>{isCheckingCloud || isSyncingCloud ? 'Syncing Outbox...' : 'Sync & Flush Outbox Now'}</span>
+              </button>
             </div>
 
             {/* Install on Android Device (PWA) */}
@@ -1111,7 +1204,7 @@ export const AndroidAppView: React.FC<AndroidAppViewProps> = ({
                   navigator.clipboard.writeText(
                     `// Android Project Directory: /android/\n// Main Activity: /android/app/src/main/java/com/inventory/pos/MainActivity.kt\n// Build file: /android/app/build.gradle.kts`
                   );
-                  alert('Android Project path copied to clipboard!');
+                  showMobileToast('Android Project path copied to clipboard!');
                 }}
                 className="w-full py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold cursor-pointer"
               >

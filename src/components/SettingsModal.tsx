@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Settings,
   X,
@@ -7,6 +7,8 @@ import {
   RotateCcw,
   Sparkles,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FileSpreadsheet,
   Building,
   DollarSign,
@@ -41,6 +43,7 @@ import {
   Terminal,
   Copy,
   CheckSquare,
+  FileText,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -65,6 +68,8 @@ import {
 } from '../utils/csv';
 import { downloadSnapshotJSON } from '../utils/cloudBackup';
 import { GoogleDriveManager } from './GoogleDriveManager';
+import { getLocalTodayDateString } from '../utils/date';
+import { getSyncedNowIso } from '../services/firebaseSync';
 import { FirebaseSyncManager } from './FirebaseSyncManager';
 import { AppLogo } from './AppLogo';
 import {
@@ -116,6 +121,11 @@ interface SettingsModalProps {
   onDeleteCloudSnapshot: (id: string) => void;
   onOpenChangePassword?: (targetUser?: AppUser) => void;
   onItemsUpdated?: (items: InventoryItem[]) => void;
+  lastSyncTime?: string;
+  isSyncingCloud?: boolean;
+  pendingOutboxCount?: number;
+  isOnline?: boolean;
+  onSyncNow?: () => Promise<void> | void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -143,10 +153,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDeleteCloudSnapshot,
   onOpenChangePassword,
   onItemsUpdated,
+  lastSyncTime,
+  isSyncingCloud,
+  pendingOutboxCount,
+  isOnline,
+  onSyncNow,
 }) => {
   const [activeTab, setActiveTab] = useState<
     'devices' | 'updates' | 'cloud_backup' | 'firestore_sync' | 'gdrive' | 'csv' | 'presets' | 'general' | 'backup'
   >('devices');
+
+  // Tab horizontal scroll ref & control states
+  const tabsContainerRef = useRef<HTMLDivElement>(null);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(true);
+
+  const updateScrollButtons = () => {
+    if (tabsContainerRef.current) {
+      const { scrollLeft, scrollWidth, clientWidth } = tabsContainerRef.current;
+      setCanScrollLeft(scrollLeft > 4);
+      setCanScrollRight(scrollLeft + clientWidth < scrollWidth - 4);
+    }
+  };
+
+  const handleScrollTabs = (direction: 'left' | 'right') => {
+    if (tabsContainerRef.current) {
+      const scrollAmount = 260;
+      tabsContainerRef.current.scrollBy({
+        left: direction === 'left' ? -scrollAmount : scrollAmount,
+        behavior: 'smooth',
+      });
+    }
+  };
+
+  useEffect(() => {
+    const container = tabsContainerRef.current;
+    if (!container) return;
+
+    const timer = setTimeout(updateScrollButtons, 100);
+    container.addEventListener('scroll', updateScrollButtons, { passive: true });
+    window.addEventListener('resize', updateScrollButtons);
+
+    return () => {
+      clearTimeout(timer);
+      container.removeEventListener('scroll', updateScrollButtons);
+      window.removeEventListener('resize', updateScrollButtons);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tabsContainerRef.current) {
+      const activeEl = tabsContainerRef.current.querySelector<HTMLElement>(`[data-tab-id="${activeTab}"]`);
+      if (activeEl) {
+        activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+      }
+    }
+    updateScrollButtons();
+  }, [activeTab]);
 
   // GitHub Auto-Updates State
   const [updaterStatus, setUpdaterStatus] = useState<{
@@ -155,12 +218,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     version?: string;
     percent?: number;
     speed?: number;
+    is404?: boolean;
+    rawError?: string;
   }>({ status: 'idle', message: 'Ready to check GitHub Releases' });
   const [ghOwner, setGhOwner] = useState<string>(() => {
     try {
-      return localStorage.getItem('gh_update_owner') || 'YOUR_GITHUB_USERNAME';
+      return localStorage.getItem('gh_update_owner') || 'Wagbega';
     } catch {
-      return 'YOUR_GITHUB_USERNAME';
+      return 'Wagbega';
     }
   });
   const [ghRepo, setGhRepo] = useState<string>(() => {
@@ -176,6 +241,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     publishedAt: string;
     htmlUrl: string;
     hasExe: boolean;
+    exeDownloadUrl?: string;
+    exeName?: string;
     assetsCount: number;
     body: string;
   } | null>(null);
@@ -248,14 +315,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     await upsertActiveDeviceSession(
       currentUser,
       currentUser ? 'online' : 'offline',
-      thisDeviceNameInput.trim()
+      thisDeviceNameInput.trim(),
+      true
     );
     setIsSavingDeviceName(false);
   };
 
   const handleManualHeartbeatRefresh = async () => {
     setIsRefreshingDevices(true);
-    await upsertActiveDeviceSession(currentUser, currentUser ? 'online' : 'offline');
+    await upsertActiveDeviceSession(currentUser, currentUser ? 'online' : 'offline', undefined, true);
     setNowTick(Date.now());
     setTimeout(() => setIsRefreshingDevices(false), 400);
   };
@@ -266,6 +334,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [justCompletedBackup, setJustCompletedBackup] = useState<CloudBackupSnapshot | null>(null);
   const [selectedSnapshotDetails, setSelectedSnapshotDetails] = useState<CloudBackupSnapshot | null>(null);
   const [verifiedHashId, setVerifiedHashId] = useState<string | null>(null);
+  const [deletingSnapshotId, setDeletingSnapshotId] = useState<string | null>(null);
+  const [restoringSnapshotId, setRestoringSnapshotId] = useState<string | null>(null);
+  const [confirmingPresetId, setConfirmingPresetId] = useState<string | null>(null);
+  const [isConfirmingReset, setIsConfirmingReset] = useState<boolean>(false);
 
   // Updater Electron bridge listener
   useEffect(() => {
@@ -335,14 +407,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       const data = await res.json();
       const assets = Array.isArray(data.assets) ? data.assets : [];
-      const hasExe = assets.some((a: any) => typeof a.name === 'string' && a.name.endsWith('.exe'));
+      const exeAsset = assets.find((a: any) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.exe'));
+      const hasExe = Boolean(exeAsset);
 
       setLatestGhRelease({
-        tagName: data.tag_name || 'v1.2.11',
+        tagName: data.tag_name || 'v1.2.12',
         name: data.name || data.tag_name || 'Release',
         publishedAt: data.published_at || new Date().toISOString(),
         htmlUrl: data.html_url || `https://github.com/${cleanOwner}/${cleanRepo}/releases`,
         hasExe,
+        exeDownloadUrl: exeAsset?.browser_download_url,
+        exeName: exeAsset?.name,
         assetsCount: assets.length,
         body: data.body || 'No release notes provided.',
       });
@@ -431,19 +506,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       retailPrice: Number(p.retailPrice) || 0,
       location: p.location || 'Main Storage',
       unit: p.unit || 'units',
-      lastRestocked: new Date().toISOString().split('T')[0],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      lastRestocked: getLocalTodayDateString(),
+      createdAt: getSyncedNowIso(),
+      updatedAt: getSyncedNowIso(),
     }));
 
     onImportCSVItems(fullItems);
     setCsvPreview(null);
-    alert(`Successfully imported ${fullItems.length} inventory items.`);
   };
 
   const handleJsonRestoreUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!isAdmin) {
-      alert('Permission Denied: Only Administrators can restore database backups.');
       return;
     }
     const file = e.target.files?.[0];
@@ -454,10 +527,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       try {
         const json = JSON.parse(event.target?.result as string);
         onRestoreJSONBackup(json);
-        alert('Data backup successfully restored!');
         onClose();
-      } catch {
-        alert('Invalid JSON backup file format.');
+      } catch (err) {
+        console.error('Invalid JSON backup file format:', err);
       }
     };
     reader.readAsText(file);
@@ -465,7 +537,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handlePerformCloudBackup = async (type: CloudBackupFrequency = 'manual') => {
     if (!isAdmin) {
-      alert('Permission Denied: Only Administrators can initiate cloud backups.');
       return;
     }
 
@@ -498,21 +569,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-fade-in select-none">
-      <div className="bg-white dark:bg-[#202020] rounded-xl border border-black/[0.1] dark:border-white/[0.1] shadow-2xl max-w-3xl w-full max-h-[92vh] overflow-hidden flex flex-col">
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 z-50 animate-fade-in select-none">
+      <div className="bg-white dark:bg-[#202020] rounded-xl border border-black/[0.1] dark:border-white/[0.1] shadow-2xl w-full max-w-4xl h-[94vh] sm:h-auto sm:max-h-[90vh] overflow-hidden flex flex-col">
         {/* Header */}
-        <div className="p-4 border-b border-black/[0.08] dark:border-white/[0.08] flex items-center justify-between bg-slate-50 dark:bg-slate-800/60">
-          <div className="flex items-center space-x-2.5">
-            <div className="w-8 h-8 rounded-lg bg-purple-600 text-white flex items-center justify-center shadow-xs">
+        <div className="p-3 sm:p-4 border-b border-black/[0.08] dark:border-white/[0.08] flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60 shrink-0">
+          <div className="flex items-center space-x-2 sm:space-x-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-purple-600 text-white flex items-center justify-center shadow-xs shrink-0">
               <Lock className="w-4 h-4" />
             </div>
-            <div>
-              <div className="flex items-center space-x-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                 <h2 className="font-bold text-sm text-slate-900 dark:text-slate-100">
                   Dev
                 </h2>
                 <span
-                  className={`px-1.5 py-0.2 rounded text-[10px] font-bold uppercase tracking-wider ${
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 ${
                     isAdmin
                       ? 'bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300'
                       : 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
@@ -523,7 +594,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveTab('devices')}
-                  className="px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center space-x-1.5 bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border border-emerald-300/60 dark:border-emerald-800/60 cursor-pointer hover:bg-emerald-200/70 transition-colors"
+                  className="px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center space-x-1.5 bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border border-emerald-300/60 dark:border-emerald-800/60 cursor-pointer hover:bg-emerald-200/70 transition-colors shrink-0"
                   title="View active logged-in devices in Firestore"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
@@ -537,98 +608,135 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <button
             onClick={onClose}
-            className="p-1.5 rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer transition-colors"
+            className="p-1.5 rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.08] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Navigation Tabs */}
-        <div className="flex border-b border-black/[0.06] dark:border-white/[0.06] bg-slate-100/60 dark:bg-slate-800/40 px-3 sm:px-4 text-xs font-medium overflow-x-auto">
-          {[
-            {
-              id: 'devices',
-              label: 'Connected Devices',
-              icon: Monitor,
-              badge: `${onlineDevicesCount} Online`,
-              badgeColor: 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300',
-            },
-            {
-              id: 'updates',
-              label: 'GitHub Auto-Updates',
-              icon: ArrowUpCircle,
-              badge: 'v1.2.11',
-              badgeColor: 'bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300',
-            },
-            {
-              id: 'firestore_sync',
-              label: 'Firebase Cloud Sync',
-              icon: Database,
-              badge: 'Real-time',
-              badgeColor: 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300',
-            },
-            {
-              id: 'cloud_backup',
-              label: 'Cloud Backup & Schedule',
-              icon: Cloud,
-              badge: 'Daily/Wk/Mo',
-            },
-            {
-              id: 'gdrive',
-              label: 'Google Drive Sync',
-              icon: CloudUpload,
-              badge: !isAdmin ? 'Admin Only' : 'G-Drive',
-              badgeColor: !isAdmin ? 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300' : 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300',
-            },
-            {
-              id: 'csv',
-              label: 'CSV Data Hub',
-              icon: FileSpreadsheet,
-              badge: 'Import/Export',
-            },
-            {
-              id: 'presets',
-              label: 'Industry Presets',
-              icon: Sparkles,
-            },
-            {
-              id: 'general',
-              label: 'General & Currency',
-              icon: Building,
-            },
-            {
-              id: 'backup',
-              label: 'Local JSON & Reset',
-              icon: HardDrive,
-            },
-          ].map((t) => {
-            const Icon = t.icon;
-            const isActive = activeTab === t.id;
+        {/* Navigation Tabs with Scroller */}
+        <div className="relative border-b border-black/[0.06] dark:border-white/[0.06] bg-slate-100/60 dark:bg-slate-800/40 shrink-0 flex items-center">
+          {/* Left Tab Scroller Arrow */}
+          {canScrollLeft && (
+            <button
+              type="button"
+              onClick={() => handleScrollTabs('left')}
+              className="absolute left-0 top-0 bottom-0 z-20 px-1.5 flex items-center justify-center bg-gradient-to-r from-slate-100 via-slate-100/95 to-transparent dark:from-slate-800 dark:via-slate-800/95 dark:to-transparent text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+              title="Scroll tabs left"
+              aria-label="Scroll tabs left"
+            >
+              <div className="w-6 h-6 rounded-full bg-white dark:bg-slate-700 shadow-md border border-black/10 dark:border-white/10 flex items-center justify-center hover:scale-105 active:scale-95 transition-transform">
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </div>
+            </button>
+          )}
 
-            return (
-              <button
-                key={t.id}
-                onClick={() => setActiveTab(t.id as any)}
-                className={`py-2.5 px-3 border-b-2 flex items-center space-x-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                  isActive
-                    ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-semibold bg-white dark:bg-[#202020]'
-                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{t.label}</span>
-                {t.badge && (
-                  <span className={`text-[9px] px-1.5 py-0.2 font-bold rounded-full ${t.badgeColor || 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'}`}>
-                    {t.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+          {/* Tab Container */}
+          <div
+            ref={tabsContainerRef}
+            className="flex px-3 sm:px-4 text-xs font-medium overflow-x-auto scroll-smooth w-full py-0.5 scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600"
+          >
+            {[
+              {
+                id: 'devices',
+                label: 'Connected Devices',
+                icon: Monitor,
+                badge: `${onlineDevicesCount} Online`,
+                badgeColor: 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300',
+              },
+              {
+                id: 'updates',
+                label: 'App Auto-Updates',
+                icon: ArrowUpCircle,
+                badge: 'GitHub Releases',
+                badgeColor: 'bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300',
+              },
+              {
+                id: 'firestore_sync',
+                label: 'Firebase Cloud Sync',
+                icon: Database,
+                badge: 'Real-time',
+                badgeColor: 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300',
+              },
+              {
+                id: 'cloud_backup',
+                label: 'Cloud Backup & Schedule',
+                icon: Cloud,
+                badge: 'Daily/Wk/Mo',
+              },
+              {
+                id: 'gdrive',
+                label: 'Google Drive Sync',
+                icon: CloudUpload,
+                badge: !isAdmin ? 'Admin Only' : 'G-Drive',
+                badgeColor: !isAdmin ? 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300' : 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300',
+              },
+              {
+                id: 'csv',
+                label: 'CSV Data Hub',
+                icon: FileSpreadsheet,
+                badge: 'Import/Export',
+              },
+              {
+                id: 'presets',
+                label: 'Industry Presets',
+                icon: Sparkles,
+              },
+              {
+                id: 'general',
+                label: 'General & Currency',
+                icon: Building,
+              },
+              {
+                id: 'backup',
+                label: 'Local JSON & Reset',
+                icon: HardDrive,
+              },
+            ].map((t) => {
+              const Icon = t.icon;
+              const isActive = activeTab === t.id;
+
+              return (
+                <button
+                  key={t.id}
+                  data-tab-id={t.id}
+                  onClick={() => setActiveTab(t.id as any)}
+                  className={`py-2.5 px-3 border-b-2 flex items-center space-x-1.5 whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+                    isActive
+                      ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-semibold bg-white dark:bg-[#202020]'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{t.label}</span>
+                  {t.badge && (
+                    <span className={`text-[9px] px-1.5 py-0.2 font-bold rounded-full ${t.badgeColor || 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'}`}>
+                      {t.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right Tab Scroller Arrow */}
+          {canScrollRight && (
+            <button
+              type="button"
+              onClick={() => handleScrollTabs('right')}
+              className="absolute right-0 top-0 bottom-0 z-20 px-1.5 flex items-center justify-center bg-gradient-to-l from-slate-100 via-slate-100/95 to-transparent dark:from-slate-800 dark:via-slate-800/95 dark:to-transparent text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+              title="Scroll tabs right"
+              aria-label="Scroll tabs right"
+            >
+              <div className="w-6 h-6 rounded-full bg-white dark:bg-slate-700 shadow-md border border-black/10 dark:border-white/10 flex items-center justify-center hover:scale-105 active:scale-95 transition-transform">
+                <ChevronRight className="w-3.5 h-3.5" />
+              </div>
+            </button>
+          )}
         </div>
 
         {/* Tab Body */}
-        <div className="p-4 sm:p-5 overflow-y-auto space-y-4 text-xs flex-1">
+        <div className="p-3 sm:p-5 overflow-y-auto space-y-4 text-xs flex-1">
           {/* TAB 0: CONNECTED DEVICES & LIVE SESSIONS MONITOR (FIRESTORE) */}
           {activeTab === 'devices' && (
             <div className="space-y-4">
@@ -734,18 +842,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </p>
                 </div>
 
-                <div className="flex items-center space-x-2 shrink-0">
+                <div className="flex items-center space-x-2 w-full sm:w-auto">
                   <input
                     type="text"
                     value={thisDeviceNameInput}
                     onChange={(e) => setThisDeviceNameInput(e.target.value)}
                     placeholder="e.g. Main POS Terminal #1"
-                    className="bg-white dark:bg-slate-900 border border-black/[0.1] dark:border-white/[0.1] rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 w-48 sm:w-56"
+                    className="bg-white dark:bg-slate-900 border border-black/[0.1] dark:border-white/[0.1] rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 flex-1 sm:w-56"
                   />
                   <button
                     type="submit"
                     disabled={isSavingDeviceName}
-                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-lg text-xs cursor-pointer transition-colors"
+                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-lg text-xs cursor-pointer transition-colors shrink-0"
                   >
                     {isSavingDeviceName ? 'Saving...' : 'Save Name'}
                   </button>
@@ -754,7 +862,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* Connected Devices List / Table */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                   <h5 className="font-bold text-slate-900 dark:text-slate-100 flex items-center space-x-1.5">
                     <Monitor className="w-3.5 h-3.5 text-blue-600" />
                     <span>Registered & Logged-In Devices ({activeDevices.length})</span>
@@ -770,8 +878,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 ) : (
                   <div className="border border-black/[0.08] dark:border-white/[0.08] rounded-xl overflow-hidden shadow-xs">
-                    <div className="max-h-72 overflow-y-auto">
-                      <table className="w-full text-left text-[11px]">
+                    <div className="max-h-72 overflow-y-auto overflow-x-auto">
+                      <table className="w-full text-left text-[11px] min-w-[620px]">
                         <thead className="bg-slate-100 dark:bg-slate-800/90 sticky top-0 font-semibold text-slate-700 dark:text-slate-300 z-10">
                           <tr>
                             <th className="p-2.5">Status</th>
@@ -876,8 +984,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                       </button>
                                     </div>
                                   )}
-                                  <div className="text-[10px] font-mono text-slate-400">
-                                    ID: {dev.id}
+                                  <div className="text-[10px] font-mono text-slate-400 flex items-center space-x-1.5 mt-0.5">
+                                    <span>ID: {dev.id}</span>
+                                    {dev.id?.toUpperCase() === 'DEV-0B4CAC' ? (
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
+                                        Master Controller
+                                      </span>
+                                    ) : (
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                        Replica
+                                      </span>
+                                    )}
                                   </div>
                                 </td>
 
@@ -981,20 +1098,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="p-4 rounded-xl bg-gradient-to-br from-purple-500/10 via-indigo-500/10 to-blue-500/10 border border-purple-500/20 dark:border-purple-400/20 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-start space-x-3">
-                    <div className="w-10 h-10 rounded-xl bg-purple-600 dark:bg-purple-500 text-white flex items-center justify-center shrink-0 shadow-md">
+                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-purple-600 to-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md">
                       <ArrowUpCircle className="w-5 h-5" />
                     </div>
                     <div>
                       <div className="flex items-center space-x-2">
                         <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">
-                          GitHub Releases Auto-Update Engine
+                          GitHub Releases Native Auto-Updater
                         </h3>
-                        <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-purple-100 dark:bg-purple-950 text-purple-800 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
                           v{APP_BUILD_VERSION}
                         </span>
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Native background updates powered by <code>electron-updater</code> and GitHub Releases. Clients download diffs and update seamlessly without reinstalling.
+                        Native background updates served directly from GitHub Releases (<code className="text-purple-700 dark:text-purple-300">Wagbega/inventory-management</code>). Clients automatically download delta updates in the background without reinstalling or cloud hosting fees.
                       </p>
                     </div>
                   </div>
@@ -1058,6 +1175,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {updaterStatus.message || 'Auto-updater is active and checks GitHub Releases on startup and every 2 hours.'}
                     </p>
 
+                    {/* HTTP 404 Troubleshooting & Fix Guide */}
+                    {(updaterStatus.is404 || updaterStatus.message?.includes('404')) && (
+                      <div className="mt-3 p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-lg space-y-2 text-[11px] text-amber-900 dark:text-amber-200">
+                        <div className="flex items-center space-x-1.5 font-bold text-amber-800 dark:text-amber-300">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>Why HTTP 404 Occurred &amp; How to Fix It (30 Seconds):</span>
+                        </div>
+                        <p className="text-[10.5px] leading-relaxed">
+                          <strong>Root Cause:</strong> The updater downloaded <code>latest.yml</code> from GitHub, which specifies <code>url: Inventory-Management-Setup-1.2.12.exe</code> (with hyphens). However, the installer file attached to the GitHub Release was uploaded as <code>Inventory.Management.Setup.1.2.12.exe</code> (with dots). Because GitHub file URLs are exact, the download threw 404.
+                        </p>
+                        <div className="p-2 rounded bg-amber-100/70 dark:bg-amber-900/40 border border-amber-300/50 space-y-1.5 text-[10.5px]">
+                          <div className="font-semibold text-amber-900 dark:text-amber-100">Fix Options:</div>
+                          <div className="space-y-1 pl-1">
+                            <div>
+                              <strong>1. Quick Fix on GitHub:</strong> Go to{' '}
+                              <a
+                                href="https://github.com/Wagbega/Inventory-management/releases/tag/v1.2.12"
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => {
+                                  if ((window as any).electronAPI?.openExternal) {
+                                    e.preventDefault();
+                                    (window as any).electronAPI.openExternal('https://github.com/Wagbega/Inventory-management/releases/tag/v1.2.12');
+                                  }
+                                }}
+                                className="underline font-bold text-purple-700 dark:text-purple-300"
+                              >
+                                GitHub Release v1.2.12
+                              </a>{' '}
+                              &rarr; Click <em>Edit release</em> (pencil) &rarr; Upload <code>Inventory-Management-Setup-1.2.12.exe</code> (with hyphens) so it matches <code>latest.yml</code>.
+                            </div>
+                            <div>
+                              <strong>2. Direct Download:</strong> You can download and run the uploaded installer directly using the button below.
+                            </div>
+                            <div>
+                              <strong>3. Permanent Fix:</strong> We have locked <code>artifactName: Inventory-Management-Setup-${'{version}'}.exe</code> in <code>package.json</code> so all future builds always match <code>latest.yml</code> automatically!
+                            </div>
+                          </div>
+                        </div>
+
+                        {latestGhRelease?.exeDownloadUrl && (
+                          <div className="pt-1">
+                            <a
+                              href={latestGhRelease.exeDownloadUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={(e) => {
+                                if ((window as any).electronAPI?.openExternal) {
+                                  e.preventDefault();
+                                  (window as any).electronAPI.openExternal(latestGhRelease.exeDownloadUrl);
+                                }
+                              }}
+                              className="inline-flex items-center space-x-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold text-[11px] shadow-xs cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Direct Download {latestGhRelease.exeName || 'Installer (.exe)'}</span>
+                            </a>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* Progress Bar for Downloading */}
                     {updaterStatus.status === 'downloading' && typeof updaterStatus.percent === 'number' && (
                       <div className="mt-2 space-y-1">
@@ -1100,7 +1279,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       type="text"
                       value={ghOwner}
                       onChange={(e) => setGhOwner(e.target.value)}
-                      placeholder="e.g. flex or your-company"
+                      placeholder="Wagbega"
                       className="w-full bg-white dark:bg-slate-900 border border-black/[0.08] dark:border-white/[0.08] rounded-lg px-2.5 py-1.5 text-xs font-mono outline-none focus:border-purple-500"
                     />
                   </div>
@@ -1159,6 +1338,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span>•</span>
                       <span>Windows Setup Installer: {latestGhRelease.hasExe ? '✅ Detected' : '⚠️ No .exe attached yet'}</span>
                     </div>
+
+                    {latestGhRelease.exeDownloadUrl && (
+                      <div className="pt-2 border-t border-purple-100 dark:border-purple-900/30 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-[10.5px] text-slate-600 dark:text-slate-300 truncate max-w-[280px]">
+                          Installer: <strong>{latestGhRelease.exeName}</strong>
+                        </span>
+                        <a
+                          href={latestGhRelease.exeDownloadUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => {
+                            if ((window as any).electronAPI?.openExternal) {
+                              e.preventDefault();
+                              (window as any).electronAPI.openExternal(latestGhRelease.exeDownloadUrl);
+                            }
+                          }}
+                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Direct Download (.exe)</span>
+                        </a>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1169,165 +1371,199 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex items-center space-x-2">
                     <Terminal className="w-4 h-4 text-purple-600 dark:text-purple-400" />
                     <h4 className="font-bold text-xs text-slate-900 dark:text-slate-100">
-                      Step-by-Step Guide: Publishing & Automating App Updates
+                      GitHub Auto-Updater Setup &amp; Publishing Guide
                     </h4>
                   </div>
-                  <span className="text-[10px] font-mono text-purple-600 dark:text-purple-400 font-semibold">
-                    100% Automated with electron-builder
+                  <span className="text-[10px] font-mono text-purple-600 dark:text-purple-400 font-bold bg-purple-100 dark:bg-purple-950/60 px-2 py-0.5 rounded border border-purple-200 dark:border-purple-800">
+                    100% Free &bull; Unlimited Downloads
                   </span>
                 </div>
 
-                {/* Step 1 */}
-                <div className="space-y-1.5">
+                {/* FIX 1: Git Push Solution */}
+                <div className="space-y-2">
                   <div className="flex items-center space-x-2">
                     <span className="w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
                       1
                     </span>
                     <h5 className="font-bold text-xs text-slate-800 dark:text-slate-200">
-                      Push Your Project to a GitHub Repository
+                      Initialize Git &amp; Push to GitHub (Fixes "not a git repository"):
                     </h5>
                   </div>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-7">
-                    Create a new repository on <a href="https://github.com/new" target="_blank" rel="noreferrer" className="text-purple-600 underline">GitHub.com</a> (e.g. <code>inventory-management</code>). A <strong>Public</strong> repo is easiest because clients can download updates without entering credentials.
+                    If you downloaded the code as a ZIP file, Git is not initialized yet. Run this single command in PowerShell inside your project folder (<code>C:\Users\Flex\Downloads\inventory-management (11)</code>):
                   </p>
-                  <div className="pl-7">
+                  <div className="pl-7 space-y-2">
                     <div className="p-2.5 rounded-lg bg-slate-900 text-slate-200 font-mono text-[11px] flex items-center justify-between relative group">
-                      <span className="select-all">
-                        git init && git add . && git commit -m "feat: release v1.2.11" && git branch -M main && git remote add origin https://github.com/{ghOwner !== 'YOUR_GITHUB_USERNAME' ? ghOwner : 'YOUR_USERNAME'}/{ghRepo}.git && git push -u origin main
-                      </span>
+                      <span className="select-all">{"git init && git remote remove origin 2>nul & git remote add origin https://github.com/Wagbega/inventory-management.git && git add . && git commit -m \"feat: initial commit with auto-updater\" && git branch -M main && git push -u origin main --force"}</span>
                       <button
                         type="button"
-                        onClick={() =>
-                          handleCopyCommand(
-                            `git init\ngit add .\ngit commit -m "feat: release v1.2.11"\ngit branch -M main\ngit remote add origin https://github.com/${ghOwner !== 'YOUR_GITHUB_USERNAME' ? ghOwner : 'YOUR_USERNAME'}/${ghRepo}.git\ngit push -u origin main`,
-                            'cmd1'
-                          )
-                        }
+                        onClick={() => handleCopyCommand('git init && git remote remove origin 2>nul & git remote add origin https://github.com/Wagbega/inventory-management.git && git add . && git commit -m "feat: initial commit with auto-updater" && git branch -M main && git push -u origin main --force', 'cmdGit')}
                         className="ml-2 p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
                         title="Copy command"
                       >
-                        {copiedCmd === 'cmd1' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedCmd === 'cmdGit' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                       </button>
                     </div>
+                    <p className="text-[10px] text-slate-400">
+                      Or run line-by-line: <code>git init</code> &rarr; <code>git remote add origin https://github.com/Wagbega/inventory-management.git</code> &rarr; <code>git add .</code> &rarr; <code>git commit -m "init"</code> &rarr; <code>git push -u origin main --force</code>
+                    </p>
                   </div>
                 </div>
 
-                {/* Step 2 */}
-                <div className="space-y-1.5">
+                {/* STEP 2: How to Release */}
+                <div className="space-y-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
                   <div className="flex items-center space-x-2">
-                    <span className="w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                    <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
                       2
                     </span>
                     <h5 className="font-bold text-xs text-slate-800 dark:text-slate-200">
-                      Verify GitHub Config in <code>package.json</code>
+                      Publishing a Release to GitHub:
                     </h5>
                   </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-7">
-                    Your <code>package.json</code> has already been configured with the GitHub publish provider:
-                  </p>
-                  <div className="pl-7">
-                    <pre className="p-2.5 rounded-lg bg-slate-900 text-slate-200 font-mono text-[11px] overflow-x-auto">
-{`"build": {
-  "publish": {
-    "provider": "github",
-    "owner": "${ghOwner !== 'YOUR_GITHUB_USERNAME' ? ghOwner : 'YOUR_GITHUB_USERNAME'}",
-    "repo": "${ghRepo}",
-    "releaseType": "release"
-  }
-}`}
-                    </pre>
+
+                  <div className="pl-7 space-y-3">
+                    {/* Method A */}
+                    <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-black/[0.08] dark:border-white/[0.08] space-y-2">
+                      <div className="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center space-x-1.5">
+                        <span className="px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-300 text-[10px]">Method A (Recommended)</span>
+                        <span>Drag &amp; Drop to GitHub Web (No Access Token Needed)</span>
+                      </div>
+                      <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300 pl-1">
+                        <li>
+                          Run in PowerShell (Choose your target or build both):
+                          <div className="my-1.5 space-y-1.5">
+                            <div className="p-2 rounded bg-slate-900 text-slate-200 font-mono text-[10.5px] flex items-center justify-between">
+                              <div>
+                                <span className="text-emerald-400 font-bold block text-[9.5px]">Option 1: Windows Setup Installer Wizard (Desktop Shortcut + Start Menu + Auto-Updates):</span>
+                                <span className="select-all">npm run build:installer</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyCommand('npm run build:installer', 'cmdBuildInstaller')}
+                                className="ml-2 p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
+                                title="Copy command"
+                              >
+                                {copiedCmd === 'cmdBuildInstaller' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                              </button>
+                            </div>
+
+                            <div className="p-2 rounded bg-slate-900 text-slate-200 font-mono text-[10.5px] flex items-center justify-between">
+                              <div>
+                                <span className="text-blue-400 font-bold block text-[9.5px]">Option 2: Standalone Portable Version (No Installation Required):</span>
+                                <span className="select-all">npm run build:portable</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyCommand('npm run build:portable', 'cmdBuildPortable')}
+                                className="ml-2 p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
+                                title="Copy command"
+                              >
+                                {copiedCmd === 'cmdBuildPortable' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                              </button>
+                            </div>
+
+                            <div className="p-2 rounded bg-slate-900 text-slate-200 font-mono text-[10.5px] flex items-center justify-between">
+                              <div>
+                                <span className="text-purple-400 font-bold block text-[9.5px]">Option 3: Build Both Setup Installer + Portable Simultaneously:</span>
+                                <span className="select-all">npm run build:win</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyCommand('npm run build:win', 'cmdBuildWin')}
+                                className="ml-2 p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
+                                title="Copy command"
+                              >
+                                {copiedCmd === 'cmdBuildWin' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                              </button>
+                            </div>
+                          </div>
+                        </li>
+                        <li>
+                          Open <a href="https://github.com/Wagbega/inventory-management/releases/new" target="_blank" rel="noreferrer" className="text-purple-600 dark:text-purple-400 underline font-semibold">New GitHub Release</a> in your browser.
+                        </li>
+                        <li>
+                          Enter Tag name: <code className="font-mono bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded font-bold">v{APP_BUILD_VERSION}</code> (must match <code>package.json</code> version with <code>v</code> prefix).
+                        </li>
+                        <li>
+                          Open folder <code>dist-electron\</code> and drag &amp; drop these generated files into the release assets:
+                          <ul className="list-disc list-inside pl-4 mt-1 text-[10.5px] text-slate-700 dark:text-slate-300 font-mono space-y-0.5">
+                            <li><strong className="text-emerald-700 dark:text-emerald-400">Inventory-Management-Setup-{APP_BUILD_VERSION}.exe</strong> (Installer wizard)</li>
+                            <li><strong className="text-blue-700 dark:text-blue-400">Inventory-Management-Portable-{APP_BUILD_VERSION}.exe</strong> (Portable edition)</li>
+                            <li><strong>latest.yml</strong> (required by auto-updater)</li>
+                            <li><strong>Inventory-Management-Setup-{APP_BUILD_VERSION}.exe.blockmap</strong></li>
+                          </ul>
+                          <p className="mt-1.5 text-[10px] text-emerald-700 dark:text-emerald-400 font-sans">
+                            ✅ <strong>Fixed:</strong> Previously both targets shared the same name, causing the portable build to overwrite the Setup wizard. Now both have dedicated filenames (<code>-Setup-</code> vs <code>-Portable-</code>) so both are preserved!
+                          </p>
+                        </li>
+                        <li>
+                          Click <strong>Publish release</strong>! Clients will automatically download updates directly from GitHub Releases.
+                        </li>
+                      </ol>
+                    </div>
+
+                    {/* Method B */}
+                    <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-black/[0.08] dark:border-white/[0.08] space-y-2">
+                      <div className="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center space-x-1.5">
+                        <span className="px-1.5 py-0.5 rounded bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-[10px]">Method B</span>
+                        <span>1-Command Publish using GitHub Personal Access Token</span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        Create a classic Personal Access Token with <code>repo</code> scope at <a href="https://github.com/settings/tokens/new" target="_blank" rel="noreferrer" className="text-purple-600 dark:text-purple-400 underline">GitHub Token Settings</a>, then run:
+                      </p>
+                      <div className="p-2 rounded bg-slate-900 text-slate-200 font-mono text-[10.5px] flex items-center justify-between">
+                        <span className="select-all">$env:GH_TOKEN="ghp_yourTokenHere"; npm run publish:github</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyCommand('$env:GH_TOKEN="ghp_yourTokenHere"; npm run publish:github', 'cmdToken')}
+                          className="ml-2 p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
+                        >
+                          {copiedCmd === 'cmdToken' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
-                {/* Step 3 */}
-                <div className="space-y-1.5">
+                {/* STEP 3: Client PC Auto-Update Experience */}
+                <div className="space-y-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
                   <div className="flex items-center space-x-2">
-                    <span className="w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                    <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
                       3
                     </span>
                     <h5 className="font-bold text-xs text-slate-800 dark:text-slate-200">
-                      Create a GitHub Personal Access Token (GH_TOKEN)
-                    </h5>
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-7">
-                    To allow <code>electron-builder</code> to upload release files to GitHub automatically:
-                    <br />
-                    1. Go to <a href="https://github.com/settings/tokens" target="_blank" rel="noreferrer" className="text-purple-600 underline">GitHub Settings &gt; Developer settings &gt; Personal access tokens (classic)</a>.
-                    <br />
-                    2. Click <strong>Generate new token (classic)</strong>.
-                    <br />
-                    3. Give it a note like <code>Inventory Builder</code> and check the <strong><code>repo</code></strong> box (Full control of private repositories).
-                    <br />
-                    4. Copy the generated token (starts with <code>ghp_...</code>).
-                  </p>
-                </div>
-
-                {/* Step 4 */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center space-x-2">
-                    <span className="w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
-                      4
-                    </span>
-                    <h5 className="font-bold text-xs text-slate-800 dark:text-slate-200">
-                      Build &amp; Publish Release with ONE Command
-                    </h5>
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-7">
-                    Run this in PowerShell inside your project folder:
-                  </p>
-                  <div className="pl-7 space-y-2">
-                    <div className="p-2.5 rounded-lg bg-slate-900 text-slate-200 font-mono text-[11px] flex items-center justify-between">
-                      <span className="select-all">$env:GH_TOKEN="ghp_YOUR_TOKEN_HERE"; npm run publish:win</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleCopyCommand('$env:GH_TOKEN="ghp_YOUR_TOKEN_HERE"; npm run publish:win', 'cmd2')
-                        }
-                        className="ml-2 p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
-                        title="Copy command"
-                      >
-                        {copiedCmd === 'cmd2' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      </button>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900/50 text-[11px] text-purple-900 dark:text-purple-200 space-y-1">
-                      <div className="font-semibold">What this command does automatically:</div>
-                      <ul className="list-disc list-inside space-y-0.5 text-[10.5px]">
-                        <li>Runs <code>vite build</code> to compile frontend assets to <code>dist/</code></li>
-                        <li>Compiles Windows installer <code>Inventory Management Setup ${APP_BUILD_VERSION}.exe</code></li>
-                        <li>Generates <code>latest.yml</code> containing SHA-512 hashes and blockmaps</li>
-                        <li>Creates a GitHub Release tag <code>v${APP_BUILD_VERSION}</code> and uploads all binaries directly to GitHub!</li>
-                      </ul>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Step 5 */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center space-x-2">
-                    <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
-                      5
-                    </span>
-                    <h5 className="font-bold text-xs text-slate-800 dark:text-slate-200">
-                      How Future Updates Work (Releasing v1.2.12, v1.2.13...)
+                      How Client Machines Receive Auto-Updates:
                     </h5>
                   </div>
                   <div className="pl-7 space-y-2 text-[11px] text-slate-600 dark:text-slate-300">
-                    <p>
-                      Whenever you want to release an update:
-                    </p>
-                    <ol className="list-decimal list-inside space-y-1 pl-1 font-medium">
-                      <li>Change <code>"version": "1.2.12"</code> in <code>package.json</code>.</li>
-                      <li>Run <code>$env:GH_TOKEN="ghp_..."; npm run publish:win</code>.</li>
-                    </ol>
                     <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 text-emerald-900 dark:text-emerald-200">
                       <div className="font-bold flex items-center space-x-1">
                         <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Seamless Client Experience:</span>
+                        <span>Seamless Background Updates:</span>
                       </div>
-                      <p className="mt-1 text-[10.5px]">
-                        Every installed user will automatically check GitHub Releases in the background. The app downloads the update diff in 5-10 seconds, prompts them <em>"Inventory version 1.2.12 has been downloaded. Restart now?"</em>, and upgrades without them needing to download any file or run an installer!
+                      <p className="mt-1 text-[10.5px] leading-relaxed">
+                        Whenever any user launches the Windows app (or every 2 hours while open), <code>electron-updater</code> queries GitHub's public API for new releases. If a higher version is published, it downloads only the changed delta blocks in the background and prompts: <em>"Inventory Management v1.2.12 downloaded. Restart now to apply?"</em>.
                       </p>
                     </div>
+                  </div>
+                </div>
+
+                {/* Quick GitHub Links */}
+                <div className="p-3 rounded-lg bg-slate-100 dark:bg-slate-900/60 border border-black/[0.06] dark:border-white/[0.06] flex items-center justify-between text-xs">
+                  <div>
+                    <div className="font-bold text-slate-800 dark:text-slate-200">GitHub Repository &amp; Releases:</div>
+                    <div className="text-[11px] text-slate-500 font-mono">https://github.com/Wagbega/inventory-management</div>
+                  </div>
+                  <div className="flex items-center space-x-2">
+                    <a
+                      href="https://github.com/Wagbega/inventory-management/releases"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded text-[11px] font-semibold flex items-center space-x-1"
+                    >
+                      <span>Releases</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
                   </div>
                 </div>
               </div>
@@ -1344,6 +1580,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onItemsUpdated(updated);
                 }
               }}
+              lastSyncTime={lastSyncTime}
+              isSyncingCloud={isSyncingCloud}
+              pendingOutboxCount={pendingOutboxCount}
+              isOnline={isOnline}
+              onSyncNow={onSyncNow}
             />
           )}
 
@@ -1424,16 +1665,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* Just Completed Toast */}
               {justCompletedBackup && (
-                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl flex items-center justify-between text-xs text-emerald-800 dark:text-emerald-200 animate-fade-in">
+                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-200 animate-fade-in">
                   <div className="flex items-center space-x-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>
                       Cloud snapshot <strong>{justCompletedBackup.id}</strong> created successfully! ({(justCompletedBackup.sizeBytes / 1024).toFixed(1)} KB, {justCompletedBackup.itemCount} SKUs, {justCompletedBackup.receiptCount} receipts)
                     </span>
                   </div>
                   <button
                     onClick={() => downloadSnapshotJSON(justCompletedBackup)}
-                    className="underline text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 dark:text-emerald-300 cursor-pointer"
+                    className="underline text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 dark:text-emerald-300 cursor-pointer shrink-0 self-start sm:self-auto"
                   >
                     Download JSON
                   </button>
@@ -1442,7 +1683,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* 1. Schedule Interval Configuration (Admin Settings) */}
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-black/[0.06] dark:border-white/[0.06] space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center space-x-2">
                     <Calendar className="w-4 h-4 text-blue-600" />
                     <h5 className="font-bold text-slate-900 dark:text-slate-100">
@@ -1651,8 +1892,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 ) : (
                   <div className="border border-black/[0.08] dark:border-white/[0.08] rounded-xl overflow-hidden shadow-xs">
-                    <div className="max-h-60 overflow-y-auto">
-                      <table className="w-full text-left text-[11px]">
+                    <div className="max-h-60 overflow-y-auto overflow-x-auto">
+                      <table className="w-full text-left text-[11px] min-w-[580px]">
                         <thead className="bg-slate-100 dark:bg-slate-800/80 sticky top-0 font-semibold text-slate-700 dark:text-slate-300 z-10">
                           <tr>
                             <th className="p-2">Snapshot / Date</th>
@@ -1735,38 +1976,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                                     {/* Restore from Cloud Snapshot (Admin Only) */}
                                     {isAdmin && (
-                                      <button
-                                        onClick={() => {
-                                          if (
-                                            window.confirm(
-                                              `Restore workspace from snapshot "${snap.id}" (${snap.type.toUpperCase()})?\nCurrent items and ledger will be replaced with this archive snapshot.`
-                                            )
-                                          ) {
-                                            onRestoreCloudSnapshot(snap);
-                                            alert(`Workspace successfully restored from snapshot ${snap.id}`);
-                                            onClose();
-                                          }
-                                        }}
-                                        className="p-1 rounded text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950 transition-colors cursor-pointer"
-                                        title="Restore Workspace to this Snapshot"
-                                      >
-                                        <RotateCcw className="w-3.5 h-3.5" />
-                                      </button>
+                                      restoringSnapshotId === snap.id ? (
+                                        <div className="inline-flex items-center space-x-1 animate-fade-in bg-slate-100 dark:bg-slate-700/80 px-1.5 py-0.5 rounded-lg border border-slate-300 dark:border-slate-600">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              onRestoreCloudSnapshot(snap);
+                                              setRestoringSnapshotId(null);
+                                              onClose();
+                                            }}
+                                            className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shadow-xs transition-colors"
+                                            title="Confirm and restore snapshot"
+                                          >
+                                            Restore
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setRestoringSnapshotId(null)}
+                                            className="px-1.5 py-0.5 rounded text-[10px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer transition-colors"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setRestoringSnapshotId(snap.id);
+                                            setDeletingSnapshotId(null);
+                                          }}
+                                          className="p-1 rounded text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950 transition-colors cursor-pointer"
+                                          title="Restore Workspace to this Snapshot"
+                                        >
+                                          <RotateCcw className="w-3.5 h-3.5" />
+                                        </button>
+                                      )
                                     )}
 
                                     {/* Delete Snapshot (Admin Only) */}
                                     {isAdmin && (
-                                      <button
-                                        onClick={() => {
-                                          if (window.confirm('Delete this cloud backup snapshot from the vault?')) {
-                                            onDeleteCloudSnapshot(snap.id);
-                                          }
-                                        }}
-                                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950 transition-colors cursor-pointer"
-                                        title="Delete Snapshot"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
+                                      deletingSnapshotId === snap.id ? (
+                                        <div className="inline-flex items-center space-x-1 animate-fade-in bg-rose-50 dark:bg-rose-950/60 px-1.5 py-0.5 rounded-lg border border-rose-200 dark:border-rose-900/60">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              onDeleteCloudSnapshot(snap.id);
+                                              setDeletingSnapshotId(null);
+                                            }}
+                                            className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-600 hover:bg-rose-700 text-white cursor-pointer shadow-xs transition-colors"
+                                            title="Confirm delete snapshot"
+                                          >
+                                            Delete
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setDeletingSnapshotId(null)}
+                                            className="px-1.5 py-0.5 rounded text-[10px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer transition-colors"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setDeletingSnapshotId(snap.id);
+                                            setRestoringSnapshotId(null);
+                                          }}
+                                          className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950 transition-colors cursor-pointer"
+                                          title="Delete Snapshot"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      )
                                     )}
                                   </div>
                                 </td>
@@ -1883,20 +2165,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 {csvPreview && csvPreview.length > 0 && (
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <span className="font-bold text-emerald-600 dark:text-emerald-400">
                         Parsed {csvPreview.length} items from CSV
                       </span>
                       <button
                         onClick={handleConfirmCSVImport}
-                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-semibold cursor-pointer shadow-xs"
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-semibold cursor-pointer shadow-xs self-start sm:self-auto"
                       >
                         Confirm Import ({csvPreview.length} SKUs)
                       </button>
                     </div>
 
-                    <div className="max-h-40 overflow-y-auto border border-black/[0.08] dark:border-white/[0.08] rounded-lg">
-                      <table className="w-full text-left text-[11px]">
+                    <div className="max-h-40 overflow-y-auto overflow-x-auto border border-black/[0.08] dark:border-white/[0.08] rounded-lg">
+                      <table className="w-full text-left text-[11px] min-w-[420px]">
                         <thead className="bg-slate-100 dark:bg-slate-800">
                           <tr>
                             <th className="p-1.5">SKU</th>
@@ -1952,22 +2234,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </p>
                     </div>
 
-                    <button
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            `Load "${preset.name}" preset dataset? Current items will be replaced.`
-                          )
-                        ) {
-                          onLoadPreset(preset);
-                          alert(`Loaded "${preset.name}" successfully.`);
-                          onClose();
-                        }
-                      }}
-                      className="w-full py-1.5 px-2.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs cursor-pointer shadow-xs"
-                    >
-                      Load Preset
-                    </button>
+                    {confirmingPresetId === preset.id ? (
+                      <div className="flex items-center space-x-1.5 w-full">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onLoadPreset(preset);
+                            setConfirmingPresetId(null);
+                            onClose();
+                          }}
+                          className="flex-1 py-1.5 px-2 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs cursor-pointer shadow-xs transition-colors"
+                        >
+                          Confirm Load
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingPresetId(null)}
+                          className="px-2.5 py-1.5 rounded bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer transition-colors"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingPresetId(preset.id)}
+                        className="w-full py-1.5 px-2.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs cursor-pointer shadow-xs transition-colors"
+                      >
+                        Load Preset
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1979,7 +2275,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="space-y-4">
               {/* Theme & Display Appearance */}
               <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-black/[0.06] dark:border-white/[0.06] space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <h5 className="font-bold text-slate-900 dark:text-slate-100 text-xs">
                       Application Theme & Color Appearance
@@ -1988,12 +2284,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       Choose between Windows Fluent Light theme, Night/Dark mode, or Match System OS settings.
                     </p>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 shrink-0 self-start sm:self-auto">
                     Active: {settings.theme === 'dark' ? 'Dark Mode' : settings.theme === 'system' ? 'System Sync' : 'Light Mode'}
                   </span>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                   <button
                     type="button"
                     onClick={() => {
@@ -2263,6 +2559,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                 </div>
+
+                {/* Receipt Memo / Warranty Terms Default Print Toggle & Note */}
+                <div className="pt-3 border-t border-black/[0.06] dark:border-white/[0.06] space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h5 className="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center space-x-1.5">
+                        <FileText className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                        <span>Receipt Memo / Warranty Terms Print Option</span>
+                      </h5>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Toggle whether warranty terms and memo appear on printed receipts and slips by default.
+                      </p>
+                    </div>
+
+                    <label className="inline-flex items-center space-x-2 cursor-pointer select-none bg-white dark:bg-slate-700 px-3 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.08] shadow-2xs shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={settings.showReceiptMemo ?? true}
+                        onChange={(e) => onUpdateSettings({ showReceiptMemo: e.target.checked })}
+                        className="w-4 h-4 text-purple-600 rounded border-gray-300 focus:ring-purple-500 cursor-pointer"
+                      />
+                      <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                        {(settings.showReceiptMemo ?? true) ? 'Print Memo Enabled' : 'Do Not Print Memo'}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        Default Memo &amp; Warranty Policy Text
+                      </label>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${
+                        (settings.showReceiptMemo ?? true)
+                          ? 'bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300'
+                          : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-400'
+                      }`}>
+                        {(settings.showReceiptMemo ?? true) ? 'Appears on Receipts' : 'Disabled from Print'}
+                      </span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={settings.receiptFooterNote || ''}
+                      onChange={(e) => onUpdateSettings({ receiptFooterNote: e.target.value })}
+                      placeholder="e.g. Thank you for your business! Goods sold in good condition are covered by standard 14-day warranty."
+                      className="w-full bg-white dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded px-2.5 py-1.5 text-xs outline-none focus:border-purple-500 font-sans"
+                    />
+                  </div>
+
+                  {/* Preset quick buttons */}
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block">
+                      Common Warranty &amp; Return Policy Presets:
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        'Goods sold in good condition are covered by standard 14-day warranty. Original receipt required.',
+                        'Return or exchange accepted within 7 days with intact tags and packaging.',
+                        'No cash refunds. Exchange or store credit valid for 30 days.',
+                        'Official receipt of purchase. Thank you for your valued patronage!',
+                      ].map((preset, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => onUpdateSettings({ receiptFooterNote: preset, showReceiptMemo: true })}
+                          className="px-2 py-1 rounded bg-white dark:bg-slate-700 hover:bg-purple-50 dark:hover:bg-purple-950/50 text-slate-700 dark:text-slate-300 hover:text-purple-700 dark:hover:text-purple-300 text-[10.5px] transition-colors border border-black/[0.06] dark:border-white/[0.06] cursor-pointer text-left"
+                        >
+                          {preset.length > 40 ? preset.substring(0, 38) + '...' : preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {/* Security & Admin Password Section */}
@@ -2455,22 +2824,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <p className="text-rose-700/80 dark:text-rose-400 text-[11px]">
                     Erase all items, purchase orders, and movement histories to start with a blank database.
                   </p>
-                  <button
-                    onClick={() => {
-                      if (
-                        window.confirm(
-                          'Are you sure you want to clear all data? This action cannot be undone.'
-                        )
-                      ) {
-                        onResetAllData();
-                        alert('All inventory data has been reset.');
-                        onClose();
-                      }
-                    }}
-                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-xs font-semibold cursor-pointer shadow-xs"
-                  >
-                    Reset All Inventory Data
-                  </button>
+                  {isConfirmingReset ? (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onResetAllData();
+                          setIsConfirmingReset(false);
+                          onClose();
+                        }}
+                        className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded text-xs font-bold cursor-pointer shadow-xs transition-colors"
+                      >
+                        Yes, Erase &amp; Reset All Data
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsConfirmingReset(false)}
+                        className="px-3 py-1.5 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 rounded text-xs font-semibold cursor-pointer transition-colors"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setIsConfirmingReset(true)}
+                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-xs font-semibold cursor-pointer shadow-xs transition-colors"
+                    >
+                      Reset All Inventory Data
+                    </button>
+                  )}
                 </div>
               )}
             </div>

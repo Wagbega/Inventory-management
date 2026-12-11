@@ -46,6 +46,7 @@ import {
   convertReceiptsToCSV,
 } from '../utils/csv';
 import { createCloudSnapshotPayload } from '../utils/cloudBackup';
+import { getLocalTodayDateString } from '../utils/date';
 
 interface GoogleDriveManagerProps {
   currentUser: AppUser | null;
@@ -222,7 +223,7 @@ export const GoogleDriveManager: React.FC<GoogleDriveManagerProps> = ({
     setErrorMessage(null);
 
     try {
-      const timestamp = new Date().toISOString().slice(0, 10);
+      const timestamp = getLocalTodayDateString();
 
       // Upload items CSV
       setUploadStatus('Uploading Inventory items CSV...');
@@ -563,7 +564,7 @@ export const GoogleDriveManager: React.FC<GoogleDriveManagerProps> = ({
 
           {/* 3. Google Drive Remote Files Explorer */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="flex items-center space-x-2">
                 <FolderOpen className="w-4 h-4 text-blue-600" />
                 <h5 className="font-bold text-slate-900 dark:text-slate-100">
@@ -574,7 +575,7 @@ export const GoogleDriveManager: React.FC<GoogleDriveManagerProps> = ({
               <button
                 onClick={loadDriveFiles}
                 disabled={isLoadingFiles}
-                className="flex items-center space-x-1 text-xs text-blue-600 hover:text-blue-700 dark:text-blue-400 font-semibold cursor-pointer"
+                className="flex items-center space-x-1 text-xs text-blue-600 hover:text-blue-700 dark:text-blue-400 font-semibold cursor-pointer shrink-0 self-start sm:self-auto"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoadingFiles ? 'animate-spin' : ''}`} />
                 <span>Refresh Drive</span>
@@ -593,8 +594,8 @@ export const GoogleDriveManager: React.FC<GoogleDriveManagerProps> = ({
               </div>
             ) : (
               <div className="border border-black/[0.08] dark:border-white/[0.08] rounded-xl overflow-hidden shadow-xs bg-white dark:bg-slate-800/90">
-                <div className="max-h-64 overflow-y-auto">
-                  <table className="w-full text-left text-[11px]">
+                <div className="max-h-64 overflow-y-auto overflow-x-auto">
+                  <table className="w-full text-left text-[11px] min-w-[500px]">
                     <thead className="bg-slate-100 dark:bg-slate-800 sticky top-0 font-semibold text-slate-700 dark:text-slate-300 z-10">
                       <tr>
                         <th className="p-2.5">File Name & Format</th>

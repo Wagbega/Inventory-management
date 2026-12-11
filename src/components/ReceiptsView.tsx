@@ -20,9 +20,10 @@ import {
   Maximize2,
   AlertTriangle,
 } from 'lucide-react';
-import { ReceiptData, AppSettings, InventoryItem, PaymentMethod } from '../types';
+import { ReceiptData, AppSettings, InventoryItem, PaymentMethod, PricingTier } from '../types';
 import { sound } from '../utils/audio';
 import { getItemPricing } from '../utils/pricing';
+import { getSyncedNowIso } from '../services/firebaseSync';
 
 interface ReceiptsViewProps {
   receipts: ReceiptData[];
@@ -51,6 +52,7 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
   const [deleteTargetReceipt, setDeleteTargetReceipt] = useState<ReceiptData | null>(null);
 
   // Quick POS State
+  const [quickPosTier, setQuickPosTier] = useState<PricingTier>('retail');
   const [selectedItemId, setSelectedItemId] = useState<string>(items[0]?.id || '');
   const [quickPosWarning, setQuickPosWarning] = useState<string | null>(null);
   const [cartItems, setCartItems] = useState<{ item: InventoryItem; quantity: number }[]>([]);
@@ -84,10 +86,10 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
   // Cart Calculations
   const cartSubtotal = useMemo(() => {
     return cartItems.reduce((sum, entry) => {
-      const pricing = getItemPricing(entry.item);
+      const pricing = getItemPricing(entry.item, undefined, quickPosTier);
       return sum + pricing.effectivePrice * entry.quantity;
     }, 0);
-  }, [cartItems]);
+  }, [cartItems, quickPosTier]);
 
   const vatRate = settings.defaultVatRate ?? 7.5;
   const cartTax = (cartSubtotal - discountAmount) * (vatRate / 100);
@@ -156,8 +158,9 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
     const generatedReceipt: ReceiptData = {
       id: 'rec_' + Math.random().toString(36).substring(2, 9),
       receiptNumber: `REC-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`,
-      date: new Date().toISOString(),
+      date: getSyncedNowIso(),
       type: 'sale',
+      pricingTier: quickPosTier,
       companyName: settings.companyName,
       companyAddress: settings.companyAddress,
       companyPhone: settings.companyPhone,
@@ -168,15 +171,16 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
       operator: 'POS Cashier',
       paymentMethod: paymentMethod,
       items: cartItems.map((c) => {
-        const pricing = getItemPricing(c.item);
+        const pricing = getItemPricing(c.item, undefined, quickPosTier);
         return {
           itemId: c.item.id,
           sku: c.item.sku,
           name: c.item.name,
           quantity: c.quantity,
           unitPrice: pricing.effectivePrice,
-          regularPrice: pricing.wholesalePrice,
-          isPromo: pricing.isPromoActive,
+          regularPrice: c.item.retailPrice,
+          isPromo: quickPosTier === 'retail' && pricing.isPromoActive,
+          pricingTier: quickPosTier,
           unit: c.item.unit,
           total: pricing.effectivePrice * c.quantity,
         };
@@ -186,9 +190,11 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
       taxAmount: cartTax,
       discount: discountAmount,
       grandTotal: cartGrandTotal,
-      amountPaid: amountTendered > 0 ? amountTendered : cartGrandTotal,
-      changeDue: amountTendered > 0 ? changeDue : 0,
+      amountPaid: paymentMethod === 'Credit / On Account' ? 0 : (amountTendered > 0 ? amountTendered : cartGrandTotal),
+      changeDue: paymentMethod === 'Credit / On Account' ? 0 : (amountTendered > 0 ? changeDue : 0),
+      balanceDue: paymentMethod === 'Credit / On Account' ? cartGrandTotal : 0,
       notes: settings.receiptFooterNote || 'Thank you for your purchase!',
+      showMemo: settings.showReceiptMemo ?? true,
     };
 
     onCreateNewReceipt(generatedReceipt);
@@ -302,30 +308,61 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
                 );
 
                 return (
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                    <select
-                      value={selectedItemId}
-                      onChange={(e) => setSelectedItemId(e.target.value)}
-                      className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded-lg px-2.5 py-2 text-xs outline-none focus:border-blue-500"
-                    >
-                      {items.map((i) => {
-                        const inCartCount = cartItems.find((c) => c.item.id === i.id)?.quantity || 0;
-                        const pricing = getItemPricing(i);
-                        const stockLabel =
-                          i.quantity <= 0
-                            ? '[OUT OF STOCK]'
-                            : inCartCount >= i.quantity
-                            ? `[MAX IN CART: ${i.quantity}]`
-                            : `[${i.quantity} in stock]`;
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center bg-slate-200/80 dark:bg-slate-800 p-0.5 rounded-lg border border-black/[0.08] dark:border-white/[0.08]">
+                        <button
+                          type="button"
+                          onClick={() => setQuickPosTier('retail')}
+                          className={`px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer transition-colors ${
+                            quickPosTier === 'retail'
+                              ? 'bg-blue-600 text-white shadow-xs'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          🛒 Retail Mode
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQuickPosTier('wholesale')}
+                          className={`px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer transition-colors ${
+                            quickPosTier === 'wholesale'
+                              ? 'bg-emerald-600 text-white shadow-xs'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          📦 Wholesale Mode
+                        </button>
+                      </div>
+                      <span className="text-[11px] text-slate-500 font-medium">
+                        {quickPosTier === 'wholesale' ? 'Bulk trade prices' : 'Standard retail prices'}
+                      </span>
+                    </div>
 
-                        return (
-                          <option key={i.id} value={i.id}>
-                            {i.name} ({i.sku}) - {currencySymbol}{pricing.effectivePrice.toLocaleString()}{' '}
-                            {pricing.isPromoActive ? '[PROMO] ' : ''}{stockLabel}
-                          </option>
-                        );
-                      })}
-                    </select>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <select
+                        value={selectedItemId}
+                        onChange={(e) => setSelectedItemId(e.target.value)}
+                        className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded-lg px-2.5 py-2 text-xs outline-none focus:border-blue-500"
+                      >
+                        {items.map((i) => {
+                          const inCartCount = cartItems.find((c) => c.item.id === i.id)?.quantity || 0;
+                          const pricing = getItemPricing(i, undefined, quickPosTier);
+                          const stockLabel =
+                            i.quantity <= 0
+                              ? '[OUT OF STOCK]'
+                              : inCartCount >= i.quantity
+                              ? `[MAX IN CART: ${i.quantity}]`
+                              : `[${i.quantity} in stock]`;
+
+                          return (
+                            <option key={i.id} value={i.id}>
+                              {i.name} ({i.sku}) - {currencySymbol}{pricing.effectivePrice.toLocaleString()}{' '}
+                              {quickPosTier === 'retail' && pricing.isPromoActive ? '[PROMO] ' : ''}{stockLabel}
+                            </option>
+                          );
+                        })}
+                      </select>
 
                     <button
                       type="button"
@@ -358,6 +395,7 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
                         </>
                       )}
                     </button>
+                    </div>
                   </div>
                 );
               })()}
@@ -458,26 +496,35 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
                   <label className="text-[10px] text-slate-500 block mb-0.5">Payment Method</label>
                   <select
                     value={paymentMethod}
-                    onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
+                    onChange={(e) => {
+                      const m = e.target.value as PaymentMethod;
+                      setPaymentMethod(m);
+                      if (m === 'Credit / On Account') {
+                        setAmountTendered(0);
+                      }
+                    }}
                     className="w-full bg-white dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded px-2.5 py-1.5 text-xs outline-none cursor-pointer"
                   >
                     <option value="Cash">Cash</option>
                     <option value="POS / Card">POS / Card Terminal</option>
                     <option value="Bank Transfer">Bank Transfer (NIBSS)</option>
                     <option value="USSD">USSD</option>
-                    <option value="Credit / On Account">Credit</option>
+                    <option value="Credit / On Account">Credit / On Account</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="text-[10px] text-slate-500 block mb-0.5">Amount Tendered</label>
+                  <label className="text-[10px] text-slate-500 block mb-0.5">
+                    {paymentMethod === 'Credit / On Account' ? 'Amount Paid (Credit = 0.00)' : 'Amount Tendered'}
+                  </label>
                   <input
                     type="number"
                     min="0"
-                    placeholder="e.g. 5000"
-                    value={amountTendered || ''}
+                    disabled={paymentMethod === 'Credit / On Account'}
+                    placeholder={paymentMethod === 'Credit / On Account' ? '0.00 (Unpaid)' : 'e.g. 5000'}
+                    value={paymentMethod === 'Credit / On Account' ? '' : (amountTendered || '')}
                     onChange={(e) => setAmountTendered(Number(e.target.value))}
-                    className="w-full bg-white dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded px-2.5 py-1.5 font-mono text-xs outline-none"
+                    className="w-full bg-white dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded px-2.5 py-1.5 font-mono text-xs outline-none disabled:opacity-60 disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
@@ -572,8 +619,21 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
               ) : (
                 filteredReceipts.map((rec) => (
                   <tr key={rec.id} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors">
-                    <td className="p-3 font-mono font-bold text-blue-600 dark:text-blue-400">
-                      {rec.receiptNumber}
+                    <td className="p-3">
+                      <div className="flex items-center space-x-1.5 flex-wrap gap-1">
+                        <span className="font-mono font-bold text-blue-600 dark:text-blue-400">
+                          {rec.receiptNumber}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase font-mono ${
+                            rec.pricingTier === 'wholesale'
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
+                              : 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800'
+                          }`}
+                        >
+                          {rec.pricingTier === 'wholesale' ? 'Wholesale' : 'Retail'}
+                        </span>
+                      </div>
                     </td>
 
                     <td className="p-3 text-slate-600 dark:text-slate-400 font-mono text-[11px]">
@@ -592,8 +652,15 @@ export const ReceiptsView: React.FC<ReceiptsViewProps> = ({
                     </td>
 
                     <td className="p-3">
-                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-300">
+                      <span className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${
+                        rec.paymentMethod === 'Credit / On Account'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-700'
+                          : 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-300'
+                      }`}>
                         {rec.paymentMethod}
+                        {rec.paymentMethod === 'Credit / On Account' && (
+                          <span className="ml-1 text-[9px] font-bold text-rose-600 dark:text-rose-400"> (Unpaid)</span>
+                        )}
                       </span>
                     </td>
 

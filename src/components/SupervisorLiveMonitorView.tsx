@@ -38,6 +38,8 @@ import {
   StockMovement,
   ViewTab,
 } from '../types';
+import { getLocalTodayDateString, isSameLocalDate } from '../utils/date';
+import { getSyncedNowIso } from '../services/firebaseSync';
 
 interface SupervisorLiveMonitorViewProps {
   currentUser: AppUser;
@@ -96,12 +98,12 @@ export const SupervisorLiveMonitorView: React.FC<SupervisorLiveMonitorViewProps>
     setPrevEventCount(activityEvents.length);
   }, [activityEvents.length, prevEventCount, isAudioAlertEnabled]);
 
-  // Today's date string YYYY-MM-DD
-  const todayStr = new Date().toISOString().split('T')[0];
+  // Today's date string YYYY-MM-DD (Local calendar date)
+  const todayStr = getLocalTodayDateString();
 
   // Live Metrics Calculations
   const todayReceipts = useMemo(() => {
-    return receipts.filter((r) => r.date.startsWith(todayStr));
+    return receipts.filter((r) => isSameLocalDate(r.date, todayStr));
   }, [receipts, todayStr]);
 
   const todayGrossSales = useMemo(() => {
@@ -128,13 +130,13 @@ export const SupervisorLiveMonitorView: React.FC<SupervisorLiveMonitorViewProps>
 
   const todayExpensesTotal = useMemo(() => {
     return expenses
-      .filter((e) => e.date === todayStr)
+      .filter((e) => isSameLocalDate(e.date, todayStr))
       .reduce((acc, e) => acc + (e.amount || 0), 0);
   }, [expenses, todayStr]);
 
   const todayDepositsTotal = useMemo(() => {
     return deposits
-      .filter((d) => d.date === todayStr)
+      .filter((d) => isSameLocalDate(d.date, todayStr))
       .reduce((acc, d) => acc + (d.amount || 0), 0);
   }, [deposits, todayStr]);
 
@@ -163,7 +165,7 @@ export const SupervisorLiveMonitorView: React.FC<SupervisorLiveMonitorViewProps>
       if (!exists) {
         stream.push({
           id: `disp_${d.id}`,
-          timestamp: d.createdAt || new Date().toISOString(),
+          timestamp: d.createdAt || getSyncedNowIso(),
           type: 'dispatch',
           title: `Field Stock Dispatched (${d.dispatchNumber})`,
           description: `Rep ${d.repName} took ${d.itemsTaken?.length || 0} product lines for outward sales.`,
@@ -197,7 +199,7 @@ export const SupervisorLiveMonitorView: React.FC<SupervisorLiveMonitorViewProps>
       if (!exists) {
         stream.push({
           id: `rcpt_${r.id}`,
-          timestamp: r.date || new Date().toISOString(),
+          timestamp: r.date || getSyncedNowIso(),
           type: 'sale',
           title: `POS Receipt ${r.receiptNumber}`,
           description: `Customer sale of ${r.items?.length || 1} items paid via ${r.paymentMethod}.`,

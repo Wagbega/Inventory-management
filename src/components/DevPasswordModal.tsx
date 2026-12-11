@@ -63,10 +63,10 @@ export const DevPasswordModal: React.FC<DevPasswordModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fade-in select-none">
+    <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-fade-in select-none">
       <div className="bg-white dark:bg-[#1e1e1e] rounded-2xl border border-black/[0.1] dark:border-white/[0.1] shadow-2xl max-w-sm w-full overflow-hidden">
         {/* Header */}
-        <div className="p-4 border-b border-black/[0.08] dark:border-white/[0.08] bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between">
+        <div className="p-3.5 sm:p-4 border-b border-black/[0.08] dark:border-white/[0.08] bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between">
           <div className="flex items-center space-x-2">
             <div className="w-7 h-7 rounded-lg bg-purple-600 text-white flex items-center justify-center shadow-xs">
               <Lock className="w-3.5 h-3.5" />
@@ -86,7 +86,7 @@ export const DevPasswordModal: React.FC<DevPasswordModalProps> = ({
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4">
           {errorMsg && (
             <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 flex items-center space-x-2 text-xs text-rose-700 dark:text-rose-300 font-medium">
               <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />

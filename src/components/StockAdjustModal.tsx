@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -42,16 +42,24 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
   const [movementType, setMovementType] = useState<MovementType>(
     initialType === 'in' ? 'in_purchase' : 'out_sale'
   );
-  const [operator, setOperator] = useState<string>('Alex Rivera (Operator)');
+  const [operator, setOperator] = useState<string>('');
   const [referenceNumber, setReferenceNumber] = useState<string>('');
   const [reason, setReason] = useState<string>('');
   const [shouldPrintReceipt, setShouldPrintReceipt] = useState<boolean>(true);
+  const [confirmExcessOut, setConfirmExcessOut] = useState<boolean>(false);
+
+  useEffect(() => {
+    setDirection(initialType);
+    setMovementType(initialType === 'in' ? 'in_purchase' : 'out_sale');
+    setConfirmExcessOut(false);
+  }, [initialType, item?.id, isOpen]);
 
   if (!isOpen || !item) return null;
 
   const handleDirectionSwitch = (dir: 'in' | 'out') => {
     setDirection(dir);
     setMovementType(dir === 'in' ? 'in_purchase' : 'out_sale');
+    setConfirmExcessOut(false);
   };
 
   const calculatedNewQty =
@@ -59,30 +67,27 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
 
   const delta = direction === 'in' ? quantity : -quantity;
   const costImpact = quantity * item.unitCost;
+  const isExcessOut = direction === 'out' && quantity > item.quantity;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (quantity <= 0) return;
 
-    if (direction === 'out' && quantity > item.quantity) {
-      if (
-        !window.confirm(
-          `Warning: Dispatching ${quantity} ${item.unit} exceeds current stock (${item.quantity} ${item.unit}). Proceed with depletion to 0?`
-        )
-      ) {
-        return;
-      }
+    if (isExcessOut && !confirmExcessOut) {
+      setConfirmExcessOut(true);
+      return;
     }
 
     onConfirmAdjust(
       item,
       delta,
       movementType,
-      operator.trim() || 'Alex Rivera',
+      operator.trim() || 'Operator',
       referenceNumber.trim(),
       reason.trim(),
       shouldPrintReceipt
     );
+    setConfirmExcessOut(false);
     onClose();
   };
 
@@ -163,13 +168,39 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
             <div className="flex items-center space-x-2">
               <input
                 type="number"
-                min="1"
+                min="0.5"
+                step="any"
                 required
                 value={quantity}
-                onChange={(e) => setQuantity(Math.max(1, Number(e.target.value)))}
+                onChange={(e) => {
+                  setQuantity(Math.max(0.5, parseFloat(e.target.value) || 0.5));
+                  setConfirmExcessOut(false);
+                }}
                 className="flex-1 bg-white dark:bg-[#2b2b2b] border border-black/[0.08] dark:border-white/[0.08] rounded-md px-3 py-2 text-base font-mono font-bold outline-none"
               />
               <span className="text-xs text-slate-400 font-mono">{item.unit}</span>
+            </div>
+
+            {/* Quick Presets for Half crate/pack/carton and standard amounts */}
+            <div className="flex items-center flex-wrap gap-1.5 pt-1">
+              <span className="text-[10px] text-slate-400">Quick set:</span>
+              {[0.5, 1, 2, 5, 10, 20].map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  onClick={() => {
+                    setQuantity(amt);
+                    setConfirmExcessOut(false);
+                  }}
+                  className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors border cursor-pointer ${
+                    quantity === amt
+                      ? 'bg-blue-600 text-white border-blue-600 font-bold'
+                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-black/10 dark:border-white/10 hover:border-blue-400'
+                  }`}
+                >
+                  {amt === 0.5 ? '½ (Half)' : `${amt}`}
+                </button>
+              ))}
             </div>
 
             <div className="flex items-center justify-between text-xs pt-2 border-t border-black/[0.05] dark:border-white/[0.05]">
@@ -230,6 +261,7 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
                 type="text"
                 value={operator}
                 onChange={(e) => setOperator(e.target.value)}
+                placeholder="e.g. John Doe (Operator)"
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded-md px-3 py-1.5 text-xs outline-none"
               />
             </div>
@@ -264,6 +296,13 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
             </label>
           </div>
 
+          {/* Excess Outbound Warning */}
+          {confirmExcessOut && isExcessOut && (
+            <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-[11px] leading-snug">
+              <strong>Warning:</strong> Dispatching <strong>{quantity} {item.unit}</strong> exceeds current stock (<strong>{item.quantity} {item.unit}</strong>). Click <strong>Confirm Deplete to 0</strong> below to proceed.
+            </div>
+          )}
+
           {/* Footer Actions */}
           <div className="pt-3 border-t border-black/[0.08] dark:border-white/[0.08] flex items-center justify-between">
             <div className="text-[11px] text-slate-400 font-mono">
@@ -281,10 +320,16 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({
               <button
                 type="submit"
                 className={`px-4 py-1.5 rounded text-white font-semibold shadow-xs cursor-pointer ${
-                  direction === 'in' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'
+                  confirmExcessOut && isExcessOut
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : direction === 'in'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
                 }`}
               >
-                Confirm {direction === 'in' ? '+ Stock In' : '- Stock Out'}
+                {confirmExcessOut && isExcessOut
+                  ? 'Confirm Deplete to 0'
+                  : `Confirm ${direction === 'in' ? '+ Stock In' : '- Stock Out'}`}
               </button>
             </div>
           </div>

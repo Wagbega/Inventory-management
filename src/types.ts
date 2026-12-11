@@ -9,7 +9,8 @@ export interface InventoryItem {
   minQuantity: number; // Low stock threshold
   maxQuantity?: number; // Overstock threshold
   unitCost: number; // Ex Brew price (Acquisition / Brewery cost)
-  retailPrice: number; // Whole Sale price (Standard selling price)
+  wholesalePrice?: number; // Wholesale selling price (bulk / trade)
+  retailPrice: number; // Retail selling price (Direct retail / counter price)
   hasPromo?: boolean; // Whether item has a promotional price configured
   promoPrice?: number; // Promotional selling price during promo week/month
   promoStartDate?: string; // YYYY-MM-DD start of promo
@@ -23,6 +24,7 @@ export interface InventoryItem {
   createdAt: string;
   updatedAt: string;
   notes?: string;
+  deviceId?: string;
 }
 
 export type MovementType = 'in_purchase' | 'in_return' | 'in_adjustment' | 'out_sale' | 'out_damaged' | 'out_loss' | 'out_adjustment';
@@ -52,6 +54,7 @@ export interface Supplier {
   leadTimeDays: number;
   address: string;
   notes?: string;
+  updatedAt?: string;
 }
 
 export interface PurchaseOrderItem {
@@ -75,7 +78,10 @@ export interface PurchaseOrder {
   receivedDate?: string;
   totalAmount: number;
   notes?: string;
+  updatedAt?: string;
 }
+
+export type PricingTier = 'retail' | 'wholesale';
 
 export interface ReceiptLineItem {
   itemId?: string;
@@ -85,6 +91,7 @@ export interface ReceiptLineItem {
   unitPrice: number;
   regularPrice?: number;
   isPromo?: boolean;
+  pricingTier?: PricingTier;
   unit?: string;
   discount?: number;
   total: number;
@@ -103,6 +110,7 @@ export interface ReceiptData {
   receiptNumber: string;
   date: string;
   type: 'sale' | 'dispatch' | 'inbound' | 'adjustment';
+  pricingTier?: PricingTier;
   companyName: string;
   companyAddress?: string;
   companyPhone?: string;
@@ -121,8 +129,11 @@ export interface ReceiptData {
   grandTotal: number;
   amountPaid: number;
   changeDue: number;
+  balanceDue?: number; // Outstanding amount when paymentMethod is 'Credit / On Account'
   notes?: string;
+  showMemo?: boolean; // Whether memo / warranty terms appear on printed slip
   barcode?: string;
+  updatedAt?: string;
 }
 
 export type UserRole = 'admin' | 'supervisor' | 'sales_manager';
@@ -164,6 +175,8 @@ export interface ActiveDeviceSession {
   status: 'online' | 'offline' | 'revoked';
   loginTime: string;
   lastActive: string;
+  isMaster?: boolean;
+  syncRole?: 'master' | 'replica';
 }
 
 export interface ActivityEvent {
@@ -237,9 +250,12 @@ export interface AppSettings {
   taxId?: string;
   defaultVatRate?: number;
   receiptFooterNote?: string;
+  showReceiptMemo?: boolean; // Default preference: whether to print memo / warranty terms on receipts
   enableSoundEffects: boolean;
   compactTableMode: boolean;
   customLogoUrl?: string;
+  crateUnitPrices?: Record<string, number>;
+  updatedAt?: string;
 }
 
 export type ExpenseCategory =
@@ -267,6 +283,7 @@ export interface DailyExpense {
   receiptOrVoucherNo?: string;
   time?: string;
   createdAt: string;
+  updatedAt?: string;
   recordedBy?: string;
 }
 
@@ -281,6 +298,7 @@ export interface BankDeposit {
   time?: string;
   notes?: string;
   createdAt: string;
+  updatedAt?: string;
   recordedBy?: string;
 }
 
@@ -337,6 +355,22 @@ export interface SalesRepDispatch {
   updatedAt: string;
 }
 
+export interface CreditCustomerPayment {
+  id: string;
+  date: string; // YYYY-MM-DD
+  time?: string; // e.g. "14:35"
+  customerName: string;
+  customerPhone?: string;
+  receiptId?: string; // Optional: linked past credit receipt ID
+  receiptNumber?: string; // Optional: linked past receipt # (e.g. REC-2026-001)
+  amount: number; // Exact debt amount brought in (strictly debt collection only, no tips)
+  paymentMethod: 'Cash' | 'Bank Transfer' | 'POS / Card';
+  notes?: string;
+  recordedBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export type ViewTab =
   | 'dashboard'
   | 'live_monitor'
@@ -349,6 +383,22 @@ export type ViewTab =
   | 'suppliers'
   | 'team'
   | 'barcode_studio';
+
+export interface CrateReturn {
+  id: string;
+  brand: string; // Brand / Manufacturer (e.g. Nigerian Breweries, Guinness, Trophy, Coca-Cola)
+  quantity: number; // Number of crates / empties returned (brought in)
+  cratesTakenOut?: number; // Number of crates taken out / issued
+  unitPrice?: number; // Empty crate unit asset price for this brand
+  totalValue?: number; // Calculated asset value snapshot
+  date: string; // YYYY-MM-DD
+  customerOrRepName?: string; // Optional: customer, driver, or retailer returning the empties
+  bottlesPerCrate?: number; // e.g., 24 or 12 bottles per crate
+  notes?: string; // Notes on bottle condition or crate batch
+  recordedBy?: string; // Staff member who received & verified
+  createdAt: string; // ISO timestamp
+  updatedAt?: string;
+}
 
 
 

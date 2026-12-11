@@ -974,7 +974,7 @@ export const TeamManagementView: React.FC<TeamManagementViewProps> = ({
                 <input
                   type="email"
                   required
-                  placeholder="e.g. sandra@apexdynamics.io"
+                  placeholder="e.g. employee@company.com"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full bg-slate-50 dark:bg-slate-800 border border-black/[0.08] dark:border-white/[0.08] rounded-lg px-3 py-2 outline-none focus:border-blue-500"

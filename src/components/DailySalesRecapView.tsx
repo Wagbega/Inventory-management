@@ -31,6 +31,10 @@ import {
   Send,
   X,
   PieChart,
+  Coins,
+  Phone,
+  ArrowDownLeft,
+  UserCheck,
 } from 'lucide-react';
 import {
   ReceiptData,
@@ -40,13 +44,21 @@ import {
   BankDeposit,
   ExpenseCategory,
   PaymentMethod,
+  CreditCustomerPayment,
 } from '../types';
 import { sound } from '../utils/audio';
+import {
+  getLocalDateString,
+  getLocalTodayDateString,
+  shiftLocalDateString,
+  isSameLocalDate,
+} from '../utils/date';
 
 interface DailySalesRecapViewProps {
   receipts: ReceiptData[];
   expenses: DailyExpense[];
   bankDeposits: BankDeposit[];
+  creditPayments?: CreditCustomerPayment[];
   settings: AppSettings;
   currentUser?: AppUser;
   isAdmin?: boolean;
@@ -54,6 +66,8 @@ interface DailySalesRecapViewProps {
   onDeleteExpense: (expenseId: string) => void;
   onAddDeposit: (deposit: Omit<BankDeposit, 'id' | 'createdAt'>) => void;
   onDeleteDeposit: (depositId: string) => void;
+  onAddCreditPayment?: (payment: Omit<CreditCustomerPayment, 'id' | 'createdAt'>) => void;
+  onDeleteCreditPayment?: (paymentId: string) => void;
   onOpenReceipt?: (receipt: ReceiptData) => void;
 }
 
@@ -128,6 +142,7 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
   receipts,
   expenses,
   bankDeposits,
+  creditPayments = [],
   settings,
   currentUser,
   isAdmin = true,
@@ -135,20 +150,17 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
   onDeleteExpense,
   onAddDeposit,
   onDeleteDeposit,
+  onAddCreditPayment,
+  onDeleteCreditPayment,
   onOpenReceipt,
 }) => {
   // Selected Date state (defaults to today in local YYYY-MM-DD)
-  const [selectedDate, setSelectedDate] = useState<string>(() => {
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  });
+  const [selectedDate, setSelectedDate] = useState<string>(() => getLocalTodayDateString());
 
-  const [activeSection, setActiveSection] = useState<'all' | 'sales' | 'deposits' | 'expenses'>('all');
+  const [activeSection, setActiveSection] = useState<'all' | 'sales' | 'credit_repayments' | 'deposits' | 'expenses'>('all');
   const [isAddExpenseModalOpen, setIsAddExpenseModalOpen] = useState(false);
   const [isAddDepositModalOpen, setIsAddDepositModalOpen] = useState(false);
+  const [isCreditPaymentModalOpen, setIsCreditPaymentModalOpen] = useState(false);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
 
   // Expense Form State
@@ -172,42 +184,37 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
   const [depNotes, setDepNotes] = useState<string>('');
   const [depositFormError, setDepositFormError] = useState<string | null>(null);
 
+  // Credit Customer Debt Repayment Form State (Debt recovery only, strictly no tips)
+  const [creditPaymentCustomer, setCreditPaymentCustomer] = useState<string>('');
+  const [creditPaymentPhone, setCreditPaymentPhone] = useState<string>('');
+  const [creditPaymentSelectedReceiptId, setCreditPaymentSelectedReceiptId] = useState<string>('');
+  const [creditPaymentAmount, setCreditPaymentAmount] = useState<string>('');
+  const [creditPaymentMethod, setCreditPaymentMethod] = useState<'Cash' | 'Bank Transfer' | 'POS / Card'>('Cash');
+  const [creditPaymentNotes, setCreditPaymentNotes] = useState<string>('');
+  const [creditPaymentFormError, setCreditPaymentFormError] = useState<string | null>(null);
+
   const currencySymbol = settings.currencySymbol || '₦';
 
   // Quick Date Navigation
   const handleShiftDate = (days: number) => {
-    const [y, m, d] = selectedDate.split('-').map(Number);
-    const dateObj = new Date(y, m - 1, d);
-    dateObj.setDate(dateObj.getDate() + days);
-    const ny = dateObj.getFullYear();
-    const nm = String(dateObj.getMonth() + 1).padStart(2, '0');
-    const nd = String(dateObj.getDate()).padStart(2, '0');
-    setSelectedDate(`${ny}-${nm}-${nd}`);
+    setSelectedDate(shiftLocalDateString(selectedDate, days));
   };
 
   const handleSetToday = () => {
-    const d = new Date();
-    const ny = d.getFullYear();
-    const nm = String(d.getMonth() + 1).padStart(2, '0');
-    const nd = String(d.getDate()).padStart(2, '0');
-    setSelectedDate(`${ny}-${nm}-${nd}`);
+    setSelectedDate(getLocalTodayDateString());
   };
 
-  // Filter Data for the selected day
+  // Filter Data for the selected day using consistent local calendar matching
   const dayReceipts = useMemo(() => {
-    return receipts.filter((r) => {
-      if (!r.date) return false;
-      const recDate = r.date.split('T')[0];
-      return recDate === selectedDate;
-    });
+    return receipts.filter((r) => isSameLocalDate(r.date, selectedDate));
   }, [receipts, selectedDate]);
 
   const dayExpenses = useMemo(() => {
-    return expenses.filter((e) => e.date === selectedDate);
+    return expenses.filter((e) => isSameLocalDate(e.date, selectedDate));
   }, [expenses, selectedDate]);
 
   const dayDeposits = useMemo(() => {
-    return bankDeposits.filter((d) => d.date === selectedDate);
+    return bankDeposits.filter((d) => isSameLocalDate(d.date, selectedDate));
   }, [bankDeposits, selectedDate]);
 
   // --- SALES CALCULATIONS ---
@@ -317,16 +324,118 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
     };
   }, [dayDeposits]);
 
+  const dayCreditPayments = useMemo(() => {
+    return creditPayments.filter((p) => isSameLocalDate(p.date, selectedDate));
+  }, [creditPayments, selectedDate]);
+
+  // Outstanding credit receipts across the system for debt repayment linking
+  const outstandingCreditReceipts = useMemo(() => {
+    return receipts.filter((r) => {
+      const m = (r.paymentMethod || '').toLowerCase();
+      const isCredit = m.includes('credit') || m.includes('account');
+      const hasBalance = r.balanceDue !== undefined && r.balanceDue > 0;
+      return isCredit || hasBalance;
+    });
+  }, [receipts]);
+
+  const handleSelectCreditReceipt = (receiptId: string) => {
+    setCreditPaymentSelectedReceiptId(receiptId);
+    if (!receiptId) return;
+    const found = receipts.find((r) => r.id === receiptId);
+    if (found) {
+      if (found.customerName) setCreditPaymentCustomer(found.customerName);
+      if (found.customerPhone) setCreditPaymentPhone(found.customerPhone);
+      const remainingDue = found.balanceDue !== undefined ? found.balanceDue : found.grandTotal;
+      if (remainingDue > 0) {
+        setCreditPaymentAmount(String(remainingDue));
+      }
+    }
+  };
+
+  // --- CREDIT CUSTOMER DEBT REPAYMENT CALCULATIONS ---
+  const creditPaymentMetrics = useMemo(() => {
+    let totalCollected = 0;
+    let cashCollected = 0;
+    let transferCollected = 0;
+    let posCollected = 0;
+
+    dayCreditPayments.forEach((p) => {
+      const amt = Number(p.amount || 0);
+      totalCollected += amt;
+      const m = (p.paymentMethod || '').toLowerCase();
+      if (m.includes('cash')) {
+        cashCollected += amt;
+      } else if (m.includes('transfer')) {
+        transferCollected += amt;
+      } else if (m.includes('pos') || m.includes('card')) {
+        posCollected += amt;
+      }
+    });
+
+    return {
+      totalCollected,
+      cashCollected,
+      transferCollected,
+      posCollected,
+      count: dayCreditPayments.length,
+    };
+  }, [dayCreditPayments]);
+
   // --- NET RECONCILIATION ---
-  // 1. All expenses are subtracted from daily sales:
-  const netDailySales = salesMetrics.grossSales - expenseMetrics.totalExpenses;
+  // 1. Total Daily Inflow: Gross Sales + Debt Repayments collected from past credit customers
+  const totalRevenueInflow = salesMetrics.grossSales + creditPaymentMetrics.totalCollected;
+  // Net daily revenue (Inflows minus all daily expenses):
+  const netDailySales = totalRevenueInflow - expenseMetrics.totalExpenses;
 
   // 2. Cash Drawer Reconciliation:
-  // Cash Collected from Sales - Cash Expenses Paid - Cash Deposited to Bank
-  const estimatedCashInHand = salesMetrics.totalCash - expenseMetrics.cashPaidExpenses - depositMetrics.cashDeposited;
+  // (Cash from Sales + Cash from Credit Debt Repayments) - Cash Expenses Paid - Cash Deposited to Bank
+  const totalCashDrawerInflow = salesMetrics.totalCash + creditPaymentMetrics.cashCollected;
+  const estimatedCashInHand = totalCashDrawerInflow - expenseMetrics.cashPaidExpenses - depositMetrics.cashDeposited;
 
   // 3. Overall Net Remaining vs Deposited:
   const undepositedBalance = netDailySales - depositMetrics.totalDeposited;
+
+  // Submit Credit Debt Repayment Form (Strictly debt repayment, no tips)
+  const handleSaveCreditPayment = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedAmt = parseFloat(creditPaymentAmount);
+    if (isNaN(parsedAmt) || parsedAmt <= 0) {
+      setCreditPaymentFormError('Please enter a valid repayment amount greater than 0.');
+      return;
+    }
+    if (!creditPaymentCustomer.trim()) {
+      setCreditPaymentFormError('Please enter the customer name.');
+      return;
+    }
+
+    const linkedReceipt = creditPaymentSelectedReceiptId
+      ? receipts.find((r) => r.id === creditPaymentSelectedReceiptId)
+      : undefined;
+
+    onAddCreditPayment?.({
+      date: selectedDate,
+      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      customerName: creditPaymentCustomer.trim(),
+      customerPhone: creditPaymentPhone.trim() || undefined,
+      receiptId: linkedReceipt?.id,
+      receiptNumber: linkedReceipt?.receiptNumber,
+      amount: parsedAmt,
+      paymentMethod: creditPaymentMethod,
+      notes: creditPaymentNotes.trim() || undefined,
+      recordedBy: currentUser?.name || 'Cashier',
+    });
+
+    if (settings.enableSoundEffects) sound.playSuccessChime();
+    // Reset Form
+    setCreditPaymentCustomer('');
+    setCreditPaymentPhone('');
+    setCreditPaymentSelectedReceiptId('');
+    setCreditPaymentAmount('');
+    setCreditPaymentMethod('Cash');
+    setCreditPaymentNotes('');
+    setCreditPaymentFormError(null);
+    setIsCreditPaymentModalOpen(false);
+  };
 
   // Submit Expense Form
   const handleSaveExpense = (e: React.FormEvent) => {
@@ -478,6 +587,15 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
           </div>
 
           <button
+            onClick={() => setIsCreditPaymentModalOpen(true)}
+            className="flex items-center space-x-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors cursor-pointer"
+            title="Log payment brought in by a customer settling a past credit purchase"
+          >
+            <Coins className="w-3.5 h-3.5" />
+            <span>Log Debt Repayment</span>
+          </button>
+
+          <button
             onClick={() => setIsAddExpenseModalOpen(true)}
             className="flex items-center space-x-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
@@ -511,8 +629,14 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
           <span className="font-semibold">Reconciliation Date:</span>
           <span>{formattedDateString}</span>
         </div>
-        <div className="text-slate-600 dark:text-slate-400 text-[11px]">
-          {salesMetrics.receiptCount} Sales Receipts | {expenseMetrics.count} Expenses | {depositMetrics.count} Bank Deposits
+        <div className="text-slate-600 dark:text-slate-400 text-[11px] flex flex-wrap gap-2 items-center">
+          <span>{salesMetrics.receiptCount} Sales Receipts</span>
+          <span>•</span>
+          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">{creditPaymentMetrics.count} Debt Repayments</span>
+          <span>•</span>
+          <span>{expenseMetrics.count} Expenses</span>
+          <span>•</span>
+          <span>{depositMetrics.count} Bank Deposits</span>
         </div>
       </div>
 
@@ -549,6 +673,12 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
                 {currencySymbol}{salesMetrics.totalPOS.toLocaleString()}
               </span>
             </div>
+            {creditPaymentMetrics.totalCollected > 0 && (
+              <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold border-t border-black/[0.04] dark:border-white/[0.04] pt-0.5">
+                <span>+ Debt Collections:</span>
+                <span>+{currencySymbol}{creditPaymentMetrics.totalCollected.toLocaleString()}</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -588,7 +718,7 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
           </div>
         </div>
 
-        {/* 3. NET DAILY SALES (SALES - EXPENSES) */}
+        {/* 3. NET DAILY SALES (INFLOWS - EXPENSES) */}
         <div className="p-4 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-300/80 dark:border-emerald-800/80 shadow-xs relative overflow-hidden">
           <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-300 mb-1.5">
             <span className="text-[11px] font-bold uppercase tracking-wider">Net Sales (Take-Home)</span>
@@ -601,9 +731,9 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
             {netDailySales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div className="mt-2 pt-2 border-t border-emerald-200 dark:border-emerald-800/60 text-[10px] text-emerald-800 dark:text-emerald-400">
-            <span className="font-medium">Sales minus all daily expenses.</span>
+            <span className="font-medium">Total inflows minus all daily expenses.</span>
             <span className="block mt-0.5">
-              Margin: {salesMetrics.grossSales > 0 ? ((netDailySales / salesMetrics.grossSales) * 100).toFixed(1) : 0}%
+              Margin: {totalRevenueInflow > 0 ? ((netDailySales / totalRevenueInflow) * 100).toFixed(1) : 0}%
             </span>
           </div>
         </div>
@@ -652,9 +782,26 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
             {currencySymbol}
             {estimatedCashInHand.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
-          <div className="mt-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.05] text-[10px] text-slate-500">
-            <span>Cash Sales - Cash Expenses - Cash Banked</span>
-            <span className="block mt-0.5 text-slate-700 dark:text-slate-300 font-medium">
+          <div className="mt-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.05] text-[10px] text-slate-500 space-y-0.5">
+            <div className="flex justify-between">
+              <span>Sales Cash:</span>
+              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                {currencySymbol}{salesMetrics.totalCash.toLocaleString()}
+              </span>
+            </div>
+            {creditPaymentMetrics.cashCollected > 0 && (
+              <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold">
+                <span>+ Debt Repayment Cash:</span>
+                <span>+{currencySymbol}{creditPaymentMetrics.cashCollected.toLocaleString()}</span>
+              </div>
+            )}
+            <div className="flex justify-between">
+              <span>- Cash Expenses & Banked:</span>
+              <span className="font-semibold text-rose-600 dark:text-rose-400">
+                -{currencySymbol}{(expenseMetrics.cashPaidExpenses + depositMetrics.cashDeposited).toLocaleString()}
+              </span>
+            </div>
+            <span className="block mt-0.5 text-slate-700 dark:text-slate-300 font-medium text-[9px]">
               Expected in physical drawer
             </span>
           </div>
@@ -662,10 +809,10 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
       </div>
 
       {/* Section Filter Tabs */}
-      <div className="flex items-center space-x-2 border-b border-black/[0.08] dark:border-white/[0.08] text-xs font-semibold">
+      <div className="flex items-center space-x-2 border-b border-black/[0.08] dark:border-white/[0.08] text-xs font-semibold overflow-x-auto pb-0.5">
         <button
           onClick={() => setActiveSection('all')}
-          className={`pb-2 px-3 border-b-2 transition-colors cursor-pointer ${
+          className={`pb-2 px-3 border-b-2 whitespace-nowrap transition-colors cursor-pointer ${
             activeSection === 'all'
               ? 'border-blue-600 text-blue-600 dark:text-blue-400'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -675,7 +822,7 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
         </button>
         <button
           onClick={() => setActiveSection('sales')}
-          className={`pb-2 px-3 border-b-2 flex items-center space-x-1.5 transition-colors cursor-pointer ${
+          className={`pb-2 px-3 border-b-2 flex items-center space-x-1.5 whitespace-nowrap transition-colors cursor-pointer ${
             activeSection === 'sales'
               ? 'border-blue-600 text-blue-600 dark:text-blue-400'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -685,8 +832,19 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
           <span>Daily Sales Channels ({dayReceipts.length})</span>
         </button>
         <button
+          onClick={() => setActiveSection('credit_repayments')}
+          className={`pb-2 px-3 border-b-2 flex items-center space-x-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+            activeSection === 'credit_repayments'
+              ? 'border-emerald-600 text-emerald-600 dark:text-emerald-400'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+          }`}
+        >
+          <Coins className="w-3.5 h-3.5" />
+          <span>Debt Collections ({dayCreditPayments.length})</span>
+        </button>
+        <button
           onClick={() => setActiveSection('deposits')}
-          className={`pb-2 px-3 border-b-2 flex items-center space-x-1.5 transition-colors cursor-pointer ${
+          className={`pb-2 px-3 border-b-2 flex items-center space-x-1.5 whitespace-nowrap transition-colors cursor-pointer ${
             activeSection === 'deposits'
               ? 'border-blue-600 text-blue-600 dark:text-blue-400'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -697,7 +855,7 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
         </button>
         <button
           onClick={() => setActiveSection('expenses')}
-          className={`pb-2 px-3 border-b-2 flex items-center space-x-1.5 transition-colors cursor-pointer ${
+          className={`pb-2 px-3 border-b-2 flex items-center space-x-1.5 whitespace-nowrap transition-colors cursor-pointer ${
             activeSection === 'expenses'
               ? 'border-blue-600 text-blue-600 dark:text-blue-400'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -729,8 +887,8 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
             </div>
           </div>
 
-          {/* 3 Payment Channel Badges */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 bg-slate-50/50 dark:bg-slate-950/20 border-b border-black/[0.05] dark:border-white/[0.05]">
+          {/* 4 Payment Channel Badges (Including Debt Recoveries) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-4 bg-slate-50/50 dark:bg-slate-950/20 border-b border-black/[0.05] dark:border-white/[0.05]">
             {/* CASH */}
             <div className="p-3 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/50">
               <div className="flex items-center justify-between text-xs text-emerald-800 dark:text-emerald-300 font-medium">
@@ -776,6 +934,26 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
               </div>
               <div className="mt-2 text-lg font-bold text-purple-700 dark:text-purple-300 font-mono">
                 {currencySymbol}{salesMetrics.totalPOS.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              </div>
+            </div>
+
+            {/* PAST CREDIT DEBT COLLECTIONS */}
+            <div className="p-3 rounded-lg bg-teal-50/60 dark:bg-teal-950/20 border border-teal-200/80 dark:border-teal-900/50">
+              <div className="flex items-center justify-between text-xs text-teal-800 dark:text-teal-300 font-medium">
+                <span className="flex items-center gap-1.5">
+                  <Coins className="w-4 h-4 text-teal-600" />
+                  <span className="font-bold">Debt Recovered (Credit)</span>
+                </span>
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-teal-100 dark:bg-teal-900 text-teal-800 dark:text-teal-200">
+                  {creditPaymentMetrics.count} settled
+                </span>
+              </div>
+              <div className="mt-2 text-lg font-bold text-teal-700 dark:text-teal-300 font-mono">
+                {currencySymbol}{creditPaymentMetrics.totalCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              </div>
+              <div className="mt-1 text-[10px] text-teal-700/80 dark:text-teal-400 flex items-center justify-between">
+                <span>Cash: {currencySymbol}{creditPaymentMetrics.cashCollected.toLocaleString()}</span>
+                <span>Trans: {currencySymbol}{creditPaymentMetrics.transferCollected.toLocaleString()}</span>
               </div>
             </div>
           </div>
@@ -837,6 +1015,184 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
                       )}
                     </tr>
                   ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SECTION: CREDIT CUSTOMER DEBT REPAYMENTS & COLLECTIONS */}
+      {(activeSection === 'all' || activeSection === 'sales' || activeSection === 'credit_repayments') && (
+        <div className="rounded-xl border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+          <div className="p-4 border-b border-black/[0.08] dark:border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center space-x-2">
+                <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Coins className="w-4 h-4 text-emerald-600" />
+                  <span>Credit Debt Collections & Repayments</span>
+                </h3>
+                <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300">
+                  Past Credit Settled
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Money brought in today by customers who previously purchased on credit. Recorded directly into today's sales and physical cash drawer.
+              </p>
+            </div>
+            <div className="flex items-center space-x-3">
+              <div className="text-right">
+                <span className="text-[11px] text-slate-400 block">Total Recovered</span>
+                <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono">
+                  {currencySymbol}{creditPaymentMetrics.totalCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                </span>
+              </div>
+              <button
+                onClick={() => setIsCreditPaymentModalOpen(true)}
+                className="flex items-center space-x-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Log Debt Repayment</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Quick Metrics Bar */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 bg-emerald-50/30 dark:bg-emerald-950/10 border-b border-black/[0.05] dark:border-white/[0.05] text-xs">
+            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900/60">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 block">
+                Cash Brought (Into Drawer)
+              </span>
+              <div className="mt-1 text-base font-bold text-emerald-700 dark:text-emerald-300 font-mono">
+                {currencySymbol}{creditPaymentMetrics.cashCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-900/60">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 block">
+                Bank Transfer Settled
+              </span>
+              <div className="mt-1 text-base font-bold text-blue-700 dark:text-blue-300 font-mono">
+                {currencySymbol}{creditPaymentMetrics.transferCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-900/60">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 block">
+                POS Terminal Settled
+              </span>
+              <div className="mt-1 text-base font-bold text-purple-700 dark:text-purple-300 font-mono">
+                {currencySymbol}{creditPaymentMetrics.posCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              </div>
+            </div>
+          </div>
+
+          {/* Repayments List */}
+          {dayCreditPayments.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500 space-y-2">
+              <p>No credit customer debt repayments logged for {selectedDate}.</p>
+              <button
+                onClick={() => setIsCreditPaymentModalOpen(true)}
+                className="inline-flex items-center space-x-1 text-emerald-600 dark:text-emerald-400 hover:underline font-semibold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Log debt repayment from credit customer</span>
+              </button>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold uppercase tracking-wider text-[10px]">
+                  <tr>
+                    <th className="px-4 py-2">Time</th>
+                    <th className="px-4 py-2">Debtor Customer</th>
+                    <th className="px-4 py-2">Linked Credit Slip</th>
+                    <th className="px-4 py-2">Payment Method</th>
+                    <th className="px-4 py-2">Cashier / Collected By</th>
+                    <th className="px-4 py-2">Notes / Memo</th>
+                    <th className="px-4 py-2 text-right">Amount Brought</th>
+                    {isAdmin && <th className="px-4 py-2 text-center">Action</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.05]">
+                  {dayCreditPayments.map((p) => {
+                    const linkedReceipt = p.receiptId ? receipts.find((r) => r.id === p.receiptId) : undefined;
+                    return (
+                      <tr key={p.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                        <td className="px-4 py-2.5 font-mono text-slate-500 text-[11px] whitespace-nowrap">
+                          {p.time || '—'}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">
+                            {p.customerName}
+                          </div>
+                          {p.customerPhone && (
+                            <div className="text-[10px] text-slate-500 font-mono">
+                              {p.customerPhone}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          {p.receiptNumber ? (
+                            <div className="flex items-center space-x-1.5">
+                              <span className="font-mono text-blue-600 dark:text-blue-400 font-medium">
+                                #{p.receiptNumber}
+                              </span>
+                              {linkedReceipt && onOpenReceipt && (
+                                <button
+                                  onClick={() => onOpenReceipt(linkedReceipt)}
+                                  className="text-[10px] text-slate-400 hover:text-blue-600 underline cursor-pointer"
+                                  title="View original credit invoice"
+                                >
+                                  View Slip
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-slate-400 text-[11px]">Direct Entry</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                              p.paymentMethod === 'Cash'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : p.paymentMethod === 'Bank Transfer'
+                                ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300'
+                                : 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300'
+                            }`}
+                          >
+                            {p.paymentMethod}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300">
+                          {p.recordedBy || 'Cashier'}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-500 text-[11px] max-w-xs truncate">
+                          {p.notes || '—'}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                          +{currencySymbol}
+                          {p.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </td>
+                        {isAdmin && (
+                          <td className="px-4 py-2.5 text-center">
+                            {onDeleteCreditPayment && (
+                              <button
+                                onClick={() => {
+                                  if (confirm(`Delete debt repayment of ${currencySymbol}${p.amount.toLocaleString()} from ${p.customerName}?`)) {
+                                    onDeleteCreditPayment(p.id);
+                                  }
+                                }}
+                                className="p-1 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-slate-400 hover:text-rose-600 rounded transition-colors cursor-pointer"
+                                title="Delete / Cancel Record"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1153,6 +1509,12 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
                   <span>• POS Terminal Sales:</span>
                   <span>{currencySymbol}{salesMetrics.totalPOS.toLocaleString()}</span>
                 </div>
+                {creditPaymentMetrics.totalCollected > 0 && (
+                  <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold border-t border-black/[0.04] dark:border-white/[0.04] pt-0.5">
+                    <span>• Credit Debt Recoveries:</span>
+                    <span>+{currencySymbol}{creditPaymentMetrics.totalCollected.toLocaleString()}</span>
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-between py-1 text-rose-600 dark:text-rose-400 font-bold border-b border-black/[0.06] dark:border-white/[0.06] pt-2">
@@ -1227,9 +1589,15 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
               </div>
               <div className="pl-3 space-y-1 text-slate-500 text-[11px]">
                 <div className="flex justify-between">
-                  <span>• Gross Cash Collected:</span>
+                  <span>• Cash from Direct Sales:</span>
                   <span>+{currencySymbol}{salesMetrics.totalCash.toLocaleString()}</span>
                 </div>
+                {creditPaymentMetrics.cashCollected > 0 && (
+                  <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <span>• Cash from Debt Repayments:</span>
+                    <span>+{currencySymbol}{creditPaymentMetrics.cashCollected.toLocaleString()}</span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span>• Cash Paid out for Expenses:</span>
                   <span>-{currencySymbol}{expenseMetrics.cashPaidExpenses.toLocaleString()}</span>
@@ -1661,6 +2029,201 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
         </div>
       )}
 
+      {/* MODAL: LOG CREDIT CUSTOMER DEBT REPAYMENT (NO TIPS - STRICTLY DEBT COLLECTION) */}
+      {isCreditPaymentModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-black/[0.1] dark:border-white/[0.1] shadow-2xl max-w-lg w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            {/* Modal Header */}
+            <div className="p-4 border-b border-black/[0.08] dark:border-white/[0.08] flex items-center justify-between bg-emerald-50/50 dark:bg-emerald-950/30">
+              <div className="flex items-center space-x-2">
+                <div className="w-8 h-8 rounded-lg bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center">
+                  <Coins className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">
+                    Log Credit Debt Repayment
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Record money brought by a debtor customer (Strictly debt repayment — no tips).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreditPaymentFormError(null);
+                  setIsCreditPaymentModalOpen(false);
+                }}
+                className="p-1 hover:bg-black/[0.05] dark:hover:bg-white/[0.05] rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Modal Form */}
+            <form onSubmit={handleSaveCreditPayment} className="p-5 space-y-4 text-xs">
+              {creditPaymentFormError && (
+                <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 flex items-center space-x-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{creditPaymentFormError}</span>
+                </div>
+              )}
+
+              {/* Optional: Link to Existing Outstanding Credit Receipt */}
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Select Past Credit Sale Slip (Optional)
+                </label>
+                <select
+                  value={creditPaymentSelectedReceiptId}
+                  onChange={(e) => handleSelectCreditReceipt(e.target.value)}
+                  className="w-full p-2.5 rounded-lg border border-black/[0.1] dark:border-white/[0.1] bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-mono outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">-- Choose past credit sale or enter debtor manually below --</option>
+                  {outstandingCreditReceipts.map((r) => {
+                    const balance = r.balanceDue !== undefined ? r.balanceDue : r.grandTotal;
+                    const dateStr = r.date ? getLocalDateString(r.date) : '';
+                    return (
+                      <option key={r.id} value={r.id}>
+                        {r.customerName || 'Customer'} • #{r.receiptNumber} ({dateStr}) • Balance Due: {currencySymbol}{balance.toLocaleString()}
+                      </option>
+                    );
+                  })}
+                </select>
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Selecting a past slip auto-fills debtor details and updates the remaining slip balance upon saving.
+                </p>
+              </div>
+
+              {/* Debtor Customer Name & Phone */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Customer Name <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <User className="w-3.5 h-3.5 absolute left-2.5 top-3 text-slate-400" />
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g. Alhaji Musa / Mama Chinedu"
+                      value={creditPaymentCustomer}
+                      onChange={(e) => setCreditPaymentCustomer(e.target.value)}
+                      className="w-full pl-8 pr-3 py-2 rounded-lg border border-black/[0.1] dark:border-white/[0.1] bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-hidden focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Customer Phone (Optional)
+                  </label>
+                  <div className="relative">
+                    <Phone className="w-3.5 h-3.5 absolute left-2.5 top-3 text-slate-400" />
+                    <input
+                      type="text"
+                      placeholder="e.g. 0803 123 4567"
+                      value={creditPaymentPhone}
+                      onChange={(e) => setCreditPaymentPhone(e.target.value)}
+                      className="w-full pl-8 pr-3 py-2 rounded-lg border border-black/[0.1] dark:border-white/[0.1] bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-hidden font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Repayment Amount & Payment Method */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Amount Brought ({currencySymbol}) <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <span className="absolute left-3 top-2 text-slate-400 font-bold text-sm">
+                      {currencySymbol}
+                    </span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      required
+                      placeholder="0.00"
+                      value={creditPaymentAmount}
+                      onChange={(e) => setCreditPaymentAmount(e.target.value)}
+                      className="w-full pl-8 pr-3 py-2 rounded-lg border border-black/[0.1] dark:border-white/[0.1] bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-mono font-bold text-base outline-hidden focus:border-emerald-500"
+                    />
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    Exact debt collection amount. Strictly no tips.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Payment Method
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-black/[0.06] dark:border-white/[0.06]">
+                    {(['Cash', 'Bank Transfer', 'POS / Card'] as const).map((method) => (
+                      <button
+                        key={method}
+                        type="button"
+                        onClick={() => setCreditPaymentMethod(method)}
+                        className={`py-1.5 text-[11px] font-semibold rounded-md transition-all cursor-pointer ${
+                          creditPaymentMethod === method
+                            ? 'bg-emerald-600 text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        {method === 'Cash' ? 'Cash' : method === 'Bank Transfer' ? 'Transfer' : 'POS'}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    {creditPaymentMethod === 'Cash'
+                      ? 'Adds directly to physical cash drawer.'
+                      : 'Settled to company bank / POS account.'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Notes / Memo */}
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Notes / Payment Remarks (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Partial repayment for last week beverages / Settled balance in full"
+                  value={creditPaymentNotes}
+                  onChange={(e) => setCreditPaymentNotes(e.target.value)}
+                  className="w-full p-2 rounded-lg border border-black/[0.1] dark:border-white/[0.1] bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-hidden"
+                />
+              </div>
+
+              {/* Modal Buttons */}
+              <div className="flex items-center justify-end space-x-2 pt-3 border-t border-black/[0.08] dark:border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreditPaymentFormError(null);
+                    setIsCreditPaymentModalOpen(false);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.08] text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-semibold shadow-xs transition-colors cursor-pointer flex items-center space-x-1.5"
+                >
+                  <Coins className="w-3.5 h-3.5" />
+                  <span>Record Debt Repayment</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* MODAL 3: PRINTABLE RECONCILIATION SHEET */}
       {isPrintModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs">
@@ -1722,12 +2285,57 @@ export const DailySalesRecapView: React.FC<DailySalesRecapViewProps> = ({
                     <span>POS Terminal / Card Sales:</span>
                     <span>{currencySymbol}{salesMetrics.totalPOS.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
                   </div>
+                  {creditPaymentMetrics.totalCollected > 0 && (
+                    <div className="flex justify-between p-2 border-t border-black/[0.05] dark:border-white/[0.05] text-emerald-700 dark:text-emerald-400 font-bold">
+                      <span>Debt Recoveries (Past Credit):</span>
+                      <span>+{currencySymbol}{creditPaymentMetrics.totalCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between p-2 border-t-2 border-black/[0.1] dark:border-white/[0.1] bg-blue-50/50 dark:bg-blue-950/30 font-black text-sm text-blue-900 dark:text-blue-200">
-                    <span>TOTAL GROSS SALES:</span>
-                    <span>{currencySymbol}{salesMetrics.grossSales.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
+                    <span>TOTAL DAILY INFLOW:</span>
+                    <span>{currencySymbol}{totalRevenueInflow.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
                   </div>
                 </div>
               </div>
+
+              {/* Debt Collections Table if Any */}
+              {dayCreditPayments.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="font-bold text-xs uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                    Credit Customer Debt Recoveries Received Today
+                  </h4>
+                  <table className="w-full border border-black/[0.1] dark:border-white/[0.1] rounded-lg overflow-hidden text-left font-mono text-[11px]">
+                    <thead className="bg-slate-100 dark:bg-slate-800 text-[10px]">
+                      <tr>
+                        <th className="p-2">Time</th>
+                        <th className="p-2">Debtor Customer</th>
+                        <th className="p-2">Slip #</th>
+                        <th className="p-2">Method</th>
+                        <th className="p-2 text-right">Amount Brought</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/[0.05]">
+                      {dayCreditPayments.map((p) => (
+                        <tr key={p.id}>
+                          <td className="p-2">{p.time || '—'}</td>
+                          <td className="p-2 font-semibold">{p.customerName}</td>
+                          <td className="p-2">{p.receiptNumber ? `#${p.receiptNumber}` : '—'}</td>
+                          <td className="p-2">{p.paymentMethod}</td>
+                          <td className="p-2 text-right font-bold text-emerald-700">
+                            +{currencySymbol}{p.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          </td>
+                        </tr>
+                      ))}
+                      <tr className="bg-emerald-50/50 dark:bg-emerald-950/30 font-bold border-t-2">
+                        <td colSpan={4} className="p-2 font-black">TOTAL DEBT RECOVERED:</td>
+                        <td className="p-2 text-right text-emerald-700 font-black">
+                          +{currencySymbol}{creditPaymentMetrics.totalCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
               {/* Deductions Table */}
               <div className="space-y-2">

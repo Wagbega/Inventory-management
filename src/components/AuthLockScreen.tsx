@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Boxes,
   Shield,
@@ -10,9 +10,7 @@ import {
   EyeOff,
   UserCheck,
   AlertCircle,
-  Sparkles,
   ArrowRight,
-  Clock,
   Laptop,
 } from 'lucide-react';
 import { AppUser, AppSettings } from '../types';
@@ -30,16 +28,37 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
 }) => {
   // Active users only for sign-in
   const activeUsers = users.filter((u) => u.status === 'active');
-  const [selectedUserId, setSelectedUserId] = useState<string>(
-    activeUsers[0]?.id || users[0]?.id || ''
-  );
+  const [selectedUserId, setSelectedUserId] = useState<string>(() => {
+    try {
+      const lastId = localStorage.getItem('win_inv_last_user_id');
+      if (lastId && activeUsers.some((u) => u.id === lastId)) {
+        return lastId;
+      }
+    } catch {}
+    return activeUsers[0]?.id || users[0]?.id || '';
+  });
   const [enteredPin, setEnteredPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [manualEmail, setManualEmail] = useState('');
   const [isManualMode, setIsManualMode] = useState(false);
 
-  const selectedUser = users.find((u) => u.id === selectedUserId);
+  const selectedUser =
+    users.find((u) => u.id === selectedUserId) || activeUsers[0] || users[0];
+
+  useEffect(() => {
+    const stillValid = users.some((u) => u.id === selectedUserId);
+    if (!selectedUserId || !stillValid) {
+      let preferredId = '';
+      try {
+        const lastId = localStorage.getItem('win_inv_last_user_id');
+        if (lastId && activeUsers.some((u) => u.id === lastId)) {
+          preferredId = lastId;
+        }
+      } catch {}
+      setSelectedUserId(preferredId || activeUsers[0]?.id || users[0]?.id || '');
+    }
+  }, [users, selectedUserId, activeUsers]);
 
   const handleUserSelect = (user: AppUser) => {
     setSelectedUserId(user.id);
@@ -135,7 +154,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
             Staff Sign In & Terminal Lock
           </h1>
           <p className="text-xs text-slate-400">
-            Sign in as an Administrator or Sales Manager to access inventory, sales, and ledger tools.
+            Sign in as an Administrator, Supervisor, or Sales Manager to access inventory, sales, and ledger tools.
           </p>
         </div>
 
@@ -156,6 +175,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
             {users.map((u) => {
               const isSelected = !isManualMode && u.id === selectedUserId;
               const isAdmin = u.role === 'admin';
+              const isSupervisor = u.role === 'supervisor';
 
               return (
                 <button
@@ -174,7 +194,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                   <div className="flex items-center justify-between w-full mb-2">
                     <div
                       className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs text-white ${
-                        isAdmin ? 'bg-purple-600' : 'bg-blue-600'
+                        isAdmin ? 'bg-purple-600' : isSupervisor ? 'bg-sky-600' : 'bg-blue-600'
                       }`}
                     >
                       {u.name.charAt(0)}
@@ -195,15 +215,19 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                       className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider ${
                         isAdmin
                           ? 'bg-purple-950 text-purple-300 border border-purple-800'
+                          : isSupervisor
+                          ? 'bg-sky-950 text-sky-300 border border-sky-800'
                           : 'bg-blue-950 text-blue-300 border border-blue-800'
                       }`}
                     >
                       {isAdmin ? (
                         <Shield className="w-2.5 h-2.5" />
+                      ) : isSupervisor ? (
+                        <Eye className="w-2.5 h-2.5" />
                       ) : (
                         <Briefcase className="w-2.5 h-2.5" />
                       )}
-                      <span>{isAdmin ? 'Admin' : 'Sales'}</span>
+                      <span>{isAdmin ? 'Admin' : isSupervisor ? 'Supervisor' : 'Sales'}</span>
                     </span>
                   </div>
                 </button>
@@ -219,7 +243,11 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
               <div className="flex items-center space-x-2.5">
                 <div
                   className={`w-8 h-8 rounded-full flex items-center justify-center text-white font-bold text-xs ${
-                    selectedUser.role === 'admin' ? 'bg-purple-600' : 'bg-blue-600'
+                    selectedUser.role === 'admin'
+                      ? 'bg-purple-600'
+                      : selectedUser.role === 'supervisor'
+                      ? 'bg-sky-600'
+                      : 'bg-blue-600'
                   }`}
                 >
                   {selectedUser.name.charAt(0)}
@@ -230,7 +258,9 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                   </div>
                   <div className="text-[10px] text-slate-400">
                     {selectedUser.role === 'admin'
-                      ? 'Administrator (Full Master Access)'
+                      ? 'Administrator (Full Multi-Device Master Access)'
+                      : selectedUser.role === 'supervisor'
+                      ? 'Supervisor (Operations & Audit Monitor)'
                       : 'Sales Manager (POS Sales & Catalog)'}
                   </div>
                 </div>

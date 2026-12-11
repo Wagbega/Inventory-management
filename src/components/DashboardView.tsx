@@ -23,7 +23,9 @@ import {
   Lock,
   Truck,
 } from 'lucide-react';
-import { InventoryItem, StockMovement, AppSettings, ViewTab, ReceiptData, DailyExpense, BankDeposit, SalesRepDispatch } from '../types';
+import { InventoryItem, StockMovement, AppSettings, ViewTab, ReceiptData, DailyExpense, BankDeposit, SalesRepDispatch, CreditCustomerPayment, CrateReturn } from '../types';
+import { getLocalTodayDateString, isSameLocalDate } from '../utils/date';
+import { calculateCrateAssetValuation } from '../utils/crates';
 
 export const NairaIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
   <svg
@@ -55,10 +57,13 @@ interface DashboardViewProps {
   onExportCSV: () => void;
   onOpenCloudBackup?: () => void;
   onOpenPOSRegister?: () => void;
+  onOpenCrateReturn?: () => void;
   receipts?: ReceiptData[];
   expenses?: DailyExpense[];
   bankDeposits?: BankDeposit[];
   salesRepDispatches?: SalesRepDispatch[];
+  creditPayments?: CreditCustomerPayment[];
+  crateReturns?: CrateReturn[];
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -73,16 +78,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onExportCSV,
   onOpenCloudBackup,
   onOpenPOSRegister,
+  onOpenCrateReturn,
   receipts = [],
   expenses = [],
   bankDeposits = [],
   salesRepDispatches = [],
+  creditPayments = [],
+  crateReturns = [],
 }) => {
   // Key Metrics Calculations
   const totalCostValue = items.reduce((sum, item) => sum + item.quantity * item.unitCost, 0);
   const totalRetailValue = items.reduce((sum, item) => sum + item.quantity * item.retailPrice, 0);
   const potentialProfit = totalRetailValue - totalCostValue;
   const totalUnits = items.reduce((sum, item) => sum + item.quantity, 0);
+
+  // Empty Crates Asset Valuation (negative brand balances count as 0 physical crates / ₦0)
+  const crateValuation = calculateCrateAssetValuation(crateReturns, settings.crateUnitPrices);
+  const totalCrateAssetValue = crateValuation.totalCratesAssetValue;
+  const totalPhysicalCrates = crateValuation.totalPhysicalCrates;
+  const combinedTotalAssetValue = totalCostValue + totalCrateAssetValue;
 
   const lowStockItems = items.filter((item) => item.quantity > 0 && item.quantity <= item.minQuantity);
   const outOfStockItems = items.filter((item) => item.quantity === 0);
@@ -114,8 +128,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const recentMovements = movements.slice(0, 6);
 
   // Today's Sales & Expenses Calculations
-  const todayStr = new Date().toISOString().split('T')[0];
-  const todayReceipts = receipts.filter((r) => r.date && r.date.split('T')[0] === todayStr);
+  const todayStr = getLocalTodayDateString();
+  const todayReceipts = receipts.filter((r) => isSameLocalDate(r.date, todayStr));
   const todayGrossSales = todayReceipts.reduce((sum, r) => sum + (r.grandTotal || r.amountPaid || 0), 0);
   const todayCashSales = todayReceipts
     .filter((r) => (r.paymentMethod || '').toLowerCase().includes('cash'))
@@ -127,11 +141,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     .filter((r) => (r.paymentMethod || '').toLowerCase().includes('pos') || (r.paymentMethod || '').toLowerCase().includes('card'))
     .reduce((sum, r) => sum + (r.grandTotal || r.amountPaid || 0), 0);
 
-  const todayExpenses = expenses.filter((e) => e.date === todayStr);
+  const todayCreditList = creditPayments.filter((p) => isSameLocalDate(p.date, todayStr));
+  const todayCreditRecovered = todayCreditList.reduce((sum, p) => sum + (p.amount || 0), 0);
+  const todayExpenses = expenses.filter((e) => isSameLocalDate(e.date, todayStr));
   const todayTotalExpenses = todayExpenses.reduce((sum, e) => sum + (e.amount || 0), 0);
-  const todayNetSales = todayGrossSales - todayTotalExpenses;
+  const todayNetSales = (todayGrossSales + todayCreditRecovered) - todayTotalExpenses;
 
-  const todayDeposits = bankDeposits.filter((d) => d.date === todayStr);
+  const todayDeposits = bankDeposits.filter((d) => isSameLocalDate(d.date, todayStr));
   const todayTotalDeposited = todayDeposits.reduce((sum, d) => sum + (d.amount || 0), 0);
 
   // Field Sales Reps Metrics
@@ -191,14 +207,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span>POS Register (F3)</span>
             </button>
           )}
-          <button
-            id="dash-btn-new-item"
-            onClick={onOpenAddItem}
-            className="flex items-center space-x-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-md text-xs font-semibold shadow-xs transition-colors cursor-pointer"
-          >
-            <Boxes className="w-3.5 h-3.5" />
-            <span>New Item</span>
-          </button>
+          {isAdmin ? (
+            <button
+              id="dash-btn-new-item"
+              onClick={onOpenAddItem}
+              className="flex items-center space-x-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-md text-xs font-semibold shadow-xs transition-colors cursor-pointer"
+              title="Add New Inventory Item (Ctrl+N)"
+            >
+              <Boxes className="w-3.5 h-3.5" />
+              <span>New Item</span>
+            </button>
+          ) : (
+            <button
+              id="dash-btn-new-item-disabled"
+              disabled
+              title="Only Administrator accounts have permission to add new inventory items"
+              className="flex items-center space-x-1.5 px-3 py-1.5 bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 rounded-md text-xs font-medium cursor-not-allowed border border-black/[0.06] dark:border-white/[0.06]"
+            >
+              <Lock className="w-3.5 h-3.5 shrink-0 opacity-60" />
+              <span>New Item (Admin Only)</span>
+            </button>
+          )}
           <button
             id="dash-btn-scan"
             onClick={onOpenScanner}
@@ -244,9 +273,43 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <>
               <div className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 font-mono">
                 {settings.currencySymbol}
-                {totalCostValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {combinedTotalAssetValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
-              <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+              <div className="mt-1.5 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span>
+                  Stock:{' '}
+                  <strong className="font-mono text-slate-800 dark:text-slate-100">
+                    {settings.currencySymbol}
+                    {totalCostValue.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                  </strong>
+                </span>
+                <span className="text-slate-400">+</span>
+                {onOpenCrateReturn ? (
+                  <button
+                    type="button"
+                    onClick={onOpenCrateReturn}
+                    className="hover:underline text-amber-700 dark:text-amber-400 cursor-pointer text-left"
+                    title="View or price empty crates"
+                  >
+                    Crates:{' '}
+                    <strong className="font-mono">
+                      {settings.currencySymbol}
+                      {totalCrateAssetValue.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                    </strong>{' '}
+                    ({totalPhysicalCrates.toLocaleString()})
+                  </button>
+                ) : (
+                  <span className="text-amber-700 dark:text-amber-400">
+                    Crates:{' '}
+                    <strong className="font-mono">
+                      {settings.currencySymbol}
+                      {totalCrateAssetValue.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                    </strong>{' '}
+                    ({totalPhysicalCrates.toLocaleString()})
+                  </span>
+                )}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
                 <span className="text-emerald-600 dark:text-emerald-400 font-medium">
                   +{settings.currencySymbol}{potentialProfit.toLocaleString(undefined, { maximumFractionDigits: 0 })}
                 </span>
@@ -382,6 +445,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div className="mt-1 text-[10px] text-slate-500">
               Cash: {settings.currencySymbol}{todayCashSales.toLocaleString()} | Trans: {settings.currencySymbol}{todayTransferSales.toLocaleString()}
+              {todayCreditRecovered > 0 && (
+                <span className="block text-emerald-600 dark:text-emerald-400 font-medium">
+                  +{settings.currencySymbol}{todayCreditRecovered.toLocaleString()} credit debt recovered
+                </span>
+              )}
             </div>
           </div>
 

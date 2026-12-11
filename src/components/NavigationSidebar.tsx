@@ -25,6 +25,7 @@ import {
   ShoppingBag,
   Calculator,
   X,
+  PackageCheck,
 } from 'lucide-react';
 import { ViewTab, AppUser, AppSettings } from '../types';
 import { AppLogo } from './AppLogo';
@@ -49,6 +50,7 @@ interface NavigationSidebarProps {
   onOpenSettings: () => void;
   onOpenPOSRegister?: () => void;
   onOpenChangePassword?: () => void;
+  onOpenCrateReturn?: () => void;
   onSignOut?: () => void;
 }
 
@@ -72,6 +74,7 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
   onOpenSettings,
   onOpenPOSRegister,
   onOpenChangePassword,
+  onOpenCrateReturn,
   onSignOut,
 }) => {
   const isAdmin = currentUser ? currentUser.role === 'admin' : true;
@@ -241,6 +244,18 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
             <ScanLine className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
             {(!isCollapsed || isOpenMobile) && <span>Quick Scanner</span>}
           </button>
+
+          {onOpenCrateReturn && (
+            <button
+              id="sidebar-btn-crate-return"
+              onClick={() => handleAction(onOpenCrateReturn)}
+              className="w-full flex items-center justify-center space-x-2 py-2 md:py-1.5 px-2.5 bg-amber-500/10 hover:bg-amber-500/20 active:scale-[0.99] text-amber-800 dark:text-amber-200 rounded-lg md:rounded-md font-medium text-xs border border-amber-500/30 transition-all cursor-pointer min-h-[38px] md:min-h-0"
+              title="Add Crate Return (Empty Bottles)"
+            >
+              <PackageCheck className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              {(!isCollapsed || isOpenMobile) && <span>Add Crate Return</span>}
+            </button>
+          )}
         </div>
       </div>
 

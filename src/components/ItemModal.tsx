@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { InventoryItem, Supplier, AppSettings } from '../types';
 import { getItemPricing } from '../utils/pricing';
+import { getLocalDateString, getLocalTodayDateString } from '../utils/date';
+import { getSyncedNowIso } from '../services/firebaseSync';
 
 interface ItemModalProps {
   isOpen: boolean;
@@ -43,6 +45,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
     minQuantity: 5,
     maxQuantity: 50,
     unitCost: 0,
+    wholesalePrice: 0,
     retailPrice: 0,
     hasPromo: false,
     promoPrice: undefined,
@@ -62,6 +65,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
     if (itemToEdit) {
       setFormData({
         ...itemToEdit,
+        wholesalePrice: itemToEdit.wholesalePrice ?? itemToEdit.retailPrice ?? 0,
         hasPromo: Boolean(itemToEdit.hasPromo && itemToEdit.promoPrice && itemToEdit.promoPrice > 0),
       });
     } else {
@@ -75,6 +79,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
         minQuantity: 5,
         maxQuantity: 50,
         unitCost: 25.0,
+        wholesalePrice: 40.0,
         retailPrice: 45.0,
         hasPromo: false,
         promoPrice: undefined,
@@ -83,7 +88,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
         location: 'Bay 1 - Shelf A1',
         supplierId: suppliers[0]?.id || '',
         barcode: randomSku,
-        unit: 'units',
+        unit: 'crate',
         description: '',
         notes: '',
       });
@@ -98,17 +103,18 @@ export const ItemModal: React.FC<ItemModalProps> = ({
     setFormData((prev) => ({ ...prev, sku: newSku, barcode: newSku }));
   };
 
-  const handlePriceChange = (cost: number, wholesale: number) => {
+  const handlePriceChange = (cost: number, wholesale: number, retail: number) => {
     setFormData((prev) => ({
       ...prev,
       unitCost: cost,
-      retailPrice: wholesale,
+      wholesalePrice: wholesale,
+      retailPrice: retail,
     }));
   };
 
   const applyPromoPreset = (preset: 'this_week' | 'next_7_days' | 'this_month' | 'next_30_days') => {
     const now = new Date();
-    const fmtDate = (d: Date) => d.toISOString().split('T')[0];
+    const fmtDate = (d: Date) => getLocalDateString(d);
 
     if (preset === 'this_week') {
       const day = now.getDay(); // 0 Sun .. 6 Sat
@@ -149,7 +155,17 @@ export const ItemModal: React.FC<ItemModalProps> = ({
     }
   };
 
-  const margin =
+  const wholesalePriceVal =
+    formData.wholesalePrice !== undefined && formData.wholesalePrice > 0
+      ? formData.wholesalePrice
+      : (formData.retailPrice || 0);
+
+  const wholesaleMargin =
+    wholesalePriceVal > 0
+      ? (((wholesalePriceVal - (formData.unitCost || 0)) / wholesalePriceVal) * 100).toFixed(1)
+      : '0';
+
+  const retailMargin =
     formData.retailPrice && formData.retailPrice > 0
       ? (((formData.retailPrice - (formData.unitCost || 0)) / formData.retailPrice) * 100).toFixed(1)
       : '0';
@@ -167,6 +183,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
     quantity: formData.quantity || 0,
     minQuantity: formData.minQuantity || 5,
     unitCost: Number(formData.unitCost) || 0,
+    wholesalePrice: Number(formData.wholesalePrice) || Number(formData.retailPrice) || 0,
     retailPrice: Number(formData.retailPrice) || 0,
     hasPromo: Boolean(formData.hasPromo),
     promoPrice: formData.hasPromo && formData.promoPrice ? Number(formData.promoPrice) : undefined,
@@ -214,6 +231,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
       minQuantity: Number(formData.minQuantity) || 5,
       maxQuantity: formData.maxQuantity ? Number(formData.maxQuantity) : undefined,
       unitCost: Number(formData.unitCost) || 0,
+      wholesalePrice: Number(formData.wholesalePrice) || Number(formData.retailPrice) || 0,
       retailPrice: Number(formData.retailPrice) || 0,
       hasPromo: enablePromo,
       promoPrice: enablePromo ? Number(formData.promoPrice) : undefined,
@@ -225,9 +243,9 @@ export const ItemModal: React.FC<ItemModalProps> = ({
       unit: formData.unit || 'units',
       description: formData.description,
       notes: formData.notes,
-      lastRestocked: itemToEdit?.lastRestocked || new Date().toISOString().split('T')[0],
-      createdAt: itemToEdit?.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      lastRestocked: itemToEdit?.lastRestocked || getLocalTodayDateString(),
+      createdAt: itemToEdit?.createdAt || getSyncedNowIso(),
+      updatedAt: getSyncedNowIso(),
     };
 
     onSave(item);
@@ -369,34 +387,46 @@ export const ItemModal: React.FC<ItemModalProps> = ({
                 Unit of Measure
               </label>
               <select
-                value={formData.unit || 'units'}
+                value={formData.unit || 'crate'}
                 onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
                 className="w-full bg-white dark:bg-[#2b2b2b] border border-black/[0.08] dark:border-white/[0.08] rounded-md px-3 py-1.5 text-xs outline-none"
               >
-                <option value="units">units</option>
-                <option value="pcs">pcs</option>
                 <option value="crate">crate</option>
                 <option value="crates">crates</option>
-                <option value="boxes">boxes</option>
-                <option value="cartons">cartons</option>
+                <option value="half crate">half crate</option>
+                <option value="pack">pack</option>
                 <option value="packs">packs</option>
+                <option value="half pack">half pack</option>
+                <option value="carton">carton</option>
+                <option value="cartons">cartons</option>
+                <option value="half carton">half carton</option>
+                <option value="bottles">bottles</option>
+                <option value="cans">cans</option>
+                <option value="pcs">pcs</option>
+                <option value="units">units</option>
+                <option value="boxes">boxes</option>
                 <option value="kits">kits</option>
                 <option value="kg">kg</option>
                 <option value="bags">bags</option>
                 <option value="rolls">rolls</option>
-                {formData.unit && !['units', 'pcs', 'crate', 'crates', 'boxes', 'cartons', 'packs', 'kits', 'kg', 'bags', 'rolls'].includes(formData.unit) && (
+                {formData.unit && ![
+                  'crate', 'crates', 'half crate',
+                  'pack', 'packs', 'half pack',
+                  'carton', 'cartons', 'half carton',
+                  'bottles', 'cans', 'pcs', 'units', 'boxes', 'kits', 'kg', 'bags', 'rolls'
+                ].includes(formData.unit) && (
                   <option value={formData.unit}>{formData.unit}</option>
                 )}
               </select>
             </div>
           </div>
 
-          {/* Row 4: Ex Brew Price, Whole Sale Price & Margin */}
+          {/* Row 4: Ex Brew Price, Whole Sale Price & Retail Price */}
           <div className="p-3.5 bg-slate-50 dark:bg-slate-800/40 rounded-lg border border-black/[0.06] dark:border-white/[0.06] space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Ex Brew Price ({settings.currencySymbol}) *
+                  Ex Brew Cost ({settings.currencySymbol}) *
                 </label>
                 <input
                   type="number"
@@ -404,7 +434,13 @@ export const ItemModal: React.FC<ItemModalProps> = ({
                   min="0"
                   required
                   value={formData.unitCost ?? 0}
-                  onChange={(e) => handlePriceChange(Number(e.target.value), formData.retailPrice || 0)}
+                  onChange={(e) =>
+                    handlePriceChange(
+                      Number(e.target.value),
+                      formData.wholesalePrice ?? formData.retailPrice ?? 0,
+                      formData.retailPrice ?? 0
+                    )
+                  }
                   className="w-full bg-white dark:bg-[#2b2b2b] border border-black/[0.08] dark:border-white/[0.08] rounded-md px-3 py-1.5 text-xs font-mono outline-none focus:border-blue-500"
                 />
                 <span className="text-[10px] text-slate-400">Direct Brewery / Cost Price</span>
@@ -419,24 +455,55 @@ export const ItemModal: React.FC<ItemModalProps> = ({
                   step="0.01"
                   min="0"
                   required
-                  value={formData.retailPrice ?? 0}
-                  onChange={(e) => handlePriceChange(formData.unitCost || 0, Number(e.target.value))}
+                  value={formData.wholesalePrice ?? formData.retailPrice ?? 0}
+                  onChange={(e) =>
+                    handlePriceChange(
+                      formData.unitCost || 0,
+                      Number(e.target.value),
+                      formData.retailPrice ?? 0
+                    )
+                  }
                   className="w-full bg-white dark:bg-[#2b2b2b] border border-black/[0.08] dark:border-white/[0.08] rounded-md px-3 py-1.5 text-xs font-mono font-bold outline-none focus:border-blue-500"
                 />
-                <span className="text-[10px] text-slate-400">Standard Selling Price</span>
+                <span className="text-[10px] text-slate-400">Bulk / Distributor Price</span>
               </div>
 
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Standard Margin
+                <label className="block font-semibold text-blue-700 dark:text-blue-400 mb-1">
+                  Retail Price ({settings.currencySymbol}) *
                 </label>
-                <div className="h-8 flex items-center justify-between px-3 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-mono font-bold text-xs border border-emerald-200 dark:border-emerald-800">
-                  <span>{margin}%</span>
-                  <span className="text-[10px] font-normal">
-                    +{settings.currencySymbol}
-                    {Math.max(0, (formData.retailPrice || 0) - (formData.unitCost || 0)).toLocaleString()}
-                  </span>
-                </div>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={formData.retailPrice ?? 0}
+                  onChange={(e) =>
+                    handlePriceChange(
+                      formData.unitCost || 0,
+                      formData.wholesalePrice ?? formData.retailPrice ?? 0,
+                      Number(e.target.value)
+                    )
+                  }
+                  className="w-full bg-white dark:bg-[#2b2b2b] border border-blue-400 dark:border-blue-500 rounded-md px-3 py-1.5 text-xs font-mono font-bold text-blue-700 dark:text-blue-300 outline-none focus:ring-1 focus:ring-blue-500"
+                />
+                <span className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">Standard / Walk-in Retail Price</span>
+              </div>
+            </div>
+
+            {/* Margin comparison badges */}
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <div className="flex items-center justify-between px-3 py-1.5 rounded-md bg-slate-100 dark:bg-slate-800 text-xs border border-black/[0.05] dark:border-white/[0.05]">
+                <span className="text-slate-500 text-[11px]">Wholesale Margin:</span>
+                <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                  {wholesaleMargin}% (+{settings.currencySymbol}{Math.max(0, wholesalePriceVal - (formData.unitCost || 0)).toLocaleString()})
+                </span>
+              </div>
+              <div className="flex items-center justify-between px-3 py-1.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-xs border border-emerald-200 dark:border-emerald-800">
+                <span className="text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">Retail Margin:</span>
+                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                  {retailMargin}% (+{settings.currencySymbol}{Math.max(0, (formData.retailPrice || 0) - (formData.unitCost || 0)).toLocaleString()})
+                </span>
               </div>
             </div>
 
@@ -449,7 +516,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
                     checked={Boolean(formData.hasPromo)}
                     onChange={(e) => {
                       const checked = e.target.checked;
-                      const today = new Date().toISOString().split('T')[0];
+                      const today = getLocalTodayDateString();
                       setFormData((prev) => ({
                         ...prev,
                         hasPromo: checked,

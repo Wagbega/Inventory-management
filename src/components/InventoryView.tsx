@@ -23,6 +23,7 @@ import {
   Lock,
   X,
   AlertCircle,
+  PackageCheck,
 } from 'lucide-react';
 import { InventoryItem, AppSettings, StockStatus } from '../types';
 import { getItemPricing } from '../utils/pricing';
@@ -41,9 +42,10 @@ interface InventoryViewProps {
   onViewBarcode: (item: InventoryItem) => void;
   onExportCSV: () => void;
   onCreatePOWithItem: (item: InventoryItem) => void;
+  onOpenCrateReturn?: () => void;
 }
 
-type SortField = 'name' | 'sku' | 'category' | 'quantity' | 'unitCost' | 'retailPrice' | 'value' | 'margin';
+type SortField = 'name' | 'sku' | 'category' | 'quantity' | 'unitCost' | 'wholesalePrice' | 'retailPrice' | 'value' | 'margin';
 
 export const InventoryView: React.FC<InventoryViewProps> = ({
   items,
@@ -59,6 +61,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onViewBarcode,
   onExportCSV,
   onCreatePOWithItem,
+  onOpenCrateReturn,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
@@ -129,6 +132,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         } else if (sortField === 'unitCost') {
           valA = a.unitCost;
           valB = b.unitCost;
+        } else if (sortField === 'wholesalePrice') {
+          valA = a.wholesalePrice !== undefined && a.wholesalePrice > 0 ? a.wholesalePrice : a.retailPrice;
+          valB = b.wholesalePrice !== undefined && b.wholesalePrice > 0 ? b.wholesalePrice : b.retailPrice;
         } else if (sortField === 'retailPrice') {
           valA = a.retailPrice;
           valB = b.retailPrice;
@@ -191,6 +197,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
 
           <div className="flex items-center space-x-2">
+            {onOpenCrateReturn && (
+              <button
+                id="inv-btn-crate-return"
+                onClick={onOpenCrateReturn}
+                className="flex items-center space-x-1.5 px-3 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 rounded-md text-xs font-medium border border-amber-500/30 transition-colors cursor-pointer"
+                title="Record new empty bottle and crate return batch"
+              >
+                <PackageCheck className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                <span>Add Crate Return</span>
+              </button>
+            )}
+
             <button
               id="inv-btn-export"
               onClick={onExportCSV}
@@ -365,8 +383,26 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   className="p-3 cursor-pointer hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors"
                 >
                   <div className="flex items-center space-x-1">
-                    <span>Ex Brew / Whole Sale</span>
+                    <span>Ex Brew Cost</span>
                     <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                  </div>
+                </th>
+                <th
+                  onClick={() => handleSort('wholesalePrice')}
+                  className="p-3 cursor-pointer hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors"
+                >
+                  <div className="flex items-center space-x-1">
+                    <span>Whole Sale</span>
+                    <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                  </div>
+                </th>
+                <th
+                  onClick={() => handleSort('retailPrice')}
+                  className="p-3 cursor-pointer hover:bg-blue-50/50 dark:hover:bg-blue-950/30 transition-colors bg-blue-50/20 dark:bg-blue-950/10"
+                >
+                  <div className="flex items-center space-x-1 text-blue-700 dark:text-blue-400 font-bold">
+                    <span>Retail Price</span>
+                    <ArrowUpDown className="w-3 h-3 text-blue-500" />
                   </div>
                 </th>
                 <th
@@ -387,7 +423,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.05]">
               {filteredItems.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-400">
+                  <td colSpan={10} className="py-12 text-center text-slate-400">
                     <Boxes className="w-8 h-8 mx-auto mb-2 opacity-60 text-slate-400" />
                     <p className="font-medium text-slate-600 dark:text-slate-300">No inventory items found</p>
                     <p className="text-xs text-slate-400 mt-1">
@@ -402,9 +438,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   const isOut = item.quantity === 0;
                   const totalValue = item.quantity * item.unitCost;
                   const pricing = getItemPricing(item);
-                  const marginPercent =
-                    pricing.effectivePrice > 0
-                      ? (((pricing.effectivePrice - item.unitCost) / pricing.effectivePrice) * 100).toFixed(0)
+                  const wholesaleVal =
+                    item.wholesalePrice !== undefined && item.wholesalePrice > 0
+                      ? item.wholesalePrice
+                      : item.retailPrice;
+                  const wholesaleMarginPercent =
+                    wholesaleVal > 0
+                      ? (((wholesaleVal - item.unitCost) / wholesaleVal) * 100).toFixed(0)
+                      : '0';
+                  const effectiveRetail =
+                    pricing.isPromoActive && pricing.promoPrice !== undefined
+                      ? pricing.promoPrice
+                      : item.retailPrice;
+                  const retailMarginPercent =
+                    effectiveRetail > 0
+                      ? (((effectiveRetail - item.unitCost) / effectiveRetail) * 100).toFixed(0)
                       : '0';
 
                   return (
@@ -493,22 +541,32 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         </div>
                       </td>
 
-                      {/* Ex Brew / Whole Sale / Promo */}
+                      {/* Ex Brew Cost */}
                       <td className="p-3">
-                        <div className="font-mono text-slate-900 dark:text-slate-100 flex items-center flex-wrap gap-1">
-                          <span title="Ex Brew Price">
+                        <div className="font-mono text-slate-900 dark:text-slate-100 font-medium text-xs">
+                          {settings.currencySymbol}
+                          {item.unitCost.toFixed(2)}
+                        </div>
+                        <div className="text-[10px] text-slate-400">Brewery Cost</div>
+                      </td>
+
+                      {/* Whole Sale Price */}
+                      <td className="p-3">
+                        <div className="font-mono text-slate-900 dark:text-slate-100 font-semibold text-xs">
+                          {settings.currencySymbol}
+                          {wholesaleVal.toFixed(2)}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {wholesaleMarginPercent}% margin
+                        </div>
+                      </td>
+
+                      {/* Retail Price (Dedicated Column) */}
+                      <td className="p-3 bg-blue-50/20 dark:bg-blue-950/10">
+                        <div className="font-mono font-bold text-xs text-blue-700 dark:text-blue-300 flex items-center flex-wrap gap-1">
+                          <span className={pricing.isPromoActive ? 'line-through opacity-60 text-slate-500' : ''}>
                             {settings.currencySymbol}
-                            {item.unitCost.toFixed(2)}
-                          </span>
-                          <span className="text-[11px] text-slate-400">
-                            /{' '}
-                            <span
-                              className={pricing.isPromoActive ? 'line-through opacity-60' : 'text-slate-700 dark:text-slate-200 font-semibold'}
-                              title="Whole Sale Price"
-                            >
-                              {settings.currencySymbol}
-                              {item.retailPrice.toFixed(2)}
-                            </span>
+                            {item.retailPrice.toFixed(2)}
                           </span>
                           {pricing.isPromoActive && pricing.promoPrice !== undefined && (
                             <span
@@ -524,13 +582,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                               className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 text-[10px] font-medium"
                               title={pricing.promoLabel}
                             >
-                              Scheduled: {settings.currencySymbol}
+                              Starts: {settings.currencySymbol}
                               {pricing.promoPrice.toFixed(2)}
                             </span>
                           )}
                         </div>
                         <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
-                          {marginPercent}% margin {pricing.isPromoActive ? '(at promo)' : ''}
+                          {retailMarginPercent}% margin {pricing.isPromoActive ? '(promo)' : ''}
                         </div>
                       </td>
 
